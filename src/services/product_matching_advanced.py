@@ -27,6 +27,16 @@ class ProductMatchingAdvancedService:
         self._catalog_df = None
         self._embedding_model = None
         self._embedding_dim = None
+        self._faiss_build_failed = False  # Flag para evitar logs repetitivos
+        self._sentence_transformers_available = self._check_sentence_transformers()
+
+    def _check_sentence_transformers(self) -> bool:
+        """Verifica si sentence-transformers está disponible"""
+        try:
+            import sentence_transformers
+            return True
+        except ImportError:
+            return False
 
     def _load_embedding_model(self):
         """
@@ -65,24 +75,37 @@ class ProductMatchingAdvancedService:
         if self._faiss_index is not None:
             return  # Ya está construido
 
+        if self._faiss_build_failed:
+            return  # Ya falló antes, no reintentar
+
+        # Verificar que sentence-transformers esté disponible antes de continuar
+        if not self._sentence_transformers_available:
+            logger.warning("⚠️  sentence-transformers no está instalado. Instala con: pip install sentence-transformers")
+            self._faiss_build_failed = True
+            return
+
         catalog = self.embedding_service.get_catalog_embeddings()
         if catalog is None or catalog.empty:
             logger.warning("⚠️  No se pudo cargar catálogo con embeddings")
+            self._faiss_build_failed = True
             return
 
         try:
             import faiss
         except ImportError:
             logger.error("❌ FAISS no está instalado. Instala con: pip install faiss-cpu")
+            self._faiss_build_failed = True
             return
 
         # Extraer embeddings del catálogo
-        # Asumiendo que el DataFrame tiene una columna 'embedding' con arrays numpy
-        if "embedding" not in catalog.columns:
-            logger.error("❌ Catálogo no tiene columna 'embedding'")
+        # El DataFrame tiene una columna 'emb' con arrays numpy
+        embedding_col = "emb" if "emb" in catalog.columns else "embedding"
+        if embedding_col not in catalog.columns:
+            logger.error(f"❌ Catálogo no tiene columna de embeddings (buscando 'emb' o 'embedding')")
+            self._faiss_build_failed = True
             return
 
-        embeddings = np.vstack(catalog["embedding"].values).astype("float32")
+        embeddings = np.vstack(catalog[embedding_col].values).astype("float32")
 
         # Crear índice FAISS (IndexFlatIP para similitud coseno)
         dimension = embeddings.shape[1]
@@ -314,9 +337,14 @@ class ProductMatchingAdvancedService:
             DataFrame con resultados del matching
         """
         results = []
+        matched_count = 0
+        not_matched_count = 0
 
         name_col = "product_name" if "product_name" in items_df.columns else "nombre"
         ean_col = "ean" if "ean" in items_df.columns else "ean_normalized"
+
+        total_items = len(items_df)
+        logger.info(f"   🔄 Procesando {total_items} items para matching...")
 
         for idx, row in items_df.iterrows():
             ean = row.get(ean_col, None)
@@ -331,6 +359,7 @@ class ProductMatchingAdvancedService:
             }
 
             if match:
+                matched_count += 1
                 result.update(
                     {
                         "matched": True,
@@ -344,6 +373,7 @@ class ProductMatchingAdvancedService:
                     }
                 )
             else:
+                not_matched_count += 1
                 result.update(
                     {
                         "matched": False,
@@ -358,6 +388,9 @@ class ProductMatchingAdvancedService:
                 )
 
             results.append(result)
+
+        # Log resumen al final en lugar de cada item
+        logger.info(f"   ✅ Matching completado: {matched_count}/{total_items} productos matched ({not_matched_count} sin match)")
 
         return pd.DataFrame(results)
 

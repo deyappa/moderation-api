@@ -19,15 +19,15 @@ console = Console()
 
 @app.command()
 def process_day(
-    date: str = typer.Argument(
+    date: Optional[str] = typer.Argument(
         None, help="Fecha a procesar (YYYY-MM-DD). Por defecto procesa el día anterior"
     ),
-    dryrun: bool = False,
-    safe: bool = False,
-    skip_duplicates: bool = False,
-    skip_eans: bool = False,
-    basic: bool = False,
-    no_download: bool = False,
+    dryrun: bool = typer.Option(False, "--dryrun", help="Dry-run: no escribe en DynamoDB ni S3"),
+    safe: bool = typer.Option(False, "--safe", help="Safe mode: no modifica bills"),
+    skip_duplicates: bool = typer.Option(False, "--skip-duplicates", help="Omitir detección de duplicados"),
+    skip_eans: bool = typer.Option(False, "--skip-eans", help="Omitir normalización/matching de EANs"),
+    basic: bool = typer.Option(False, "--basic", help="Usar matching básico (sin embeddings/FAISS)"),
+    no_download: bool = typer.Option(False, "--no-download", help="No descargar reportes localmente"),
 ):
     """
     Procesa los tickets del día especificado
