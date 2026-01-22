@@ -1,0 +1,12 @@
+{
+  "Rules": [
+    {
+      "ID": "DeleteOldReports",
+      "Status": "Enabled",
+      "Prefix": "reports/",
+      "Expiration": {
+        "Days": 90
+      }
+    }
+  ]
+}
