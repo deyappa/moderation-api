@@ -1,6 +1,17 @@
 """
 CLI principal del sistema de moderación
 """
+# IMPORTANTE: Configurar threads ANTES de importar numpy/torch/faiss
+# Evita race conditions, deadlocks y segfaults en macOS por conflictos
+# entre OpenMP, BLAS, Accelerate y los threads internos de las librerías
+import os
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")  # macOS Accelerate
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+
 from datetime import datetime, timedelta
 from typing import Optional
 

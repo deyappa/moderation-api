@@ -28,6 +28,7 @@ class ProductMatchingAdvancedService:
         self._embedding_model = None
         self._embedding_dim = None
         self._faiss_build_failed = False  # Flag para evitar logs repetitivos
+        self._embedding_error_logged = False  # Flag para evitar logs repetitivos de errores de embedding
         self._sentence_transformers_available = self._check_sentence_transformers()
 
     def _check_sentence_transformers(self) -> bool:
@@ -50,11 +51,10 @@ class ProductMatchingAdvancedService:
 
             logger.info("📥 Cargando modelo de embeddings...")
 
-            # Usar modelo multilingüe ligero (español + inglés)
-            # Opciones:
-            # - 'paraphrase-multilingual-MiniLM-L12-v2' (118M params, rápido)
-            # - 'distiluse-base-multilingual-cased-v2' (135M params, buena calidad)
-            model_name = "paraphrase-multilingual-MiniLM-L12-v2"
+            # Usar el mismo modelo con el que se generó el catálogo de embeddings
+            # El catálogo usa paraphrase-multilingual-mpnet-base-v2 (768 dims)
+            # IMPORTANTE: Si cambias este modelo, debes regenerar el catálogo
+            model_name = "paraphrase-multilingual-mpnet-base-v2"
 
             self._embedding_model = SentenceTransformer(model_name)
             self._embedding_dim = self._embedding_model.get_sentence_embedding_dimension()
@@ -229,7 +229,10 @@ class ProductMatchingAdvancedService:
             }
 
         except Exception as e:
-            logger.error(f"❌ Error en matching por embedding: {e}")
+            # Solo loguear el error una vez para evitar spam
+            if not self._embedding_error_logged:
+                logger.error(f"❌ Error en matching por embedding: {e}")
+                self._embedding_error_logged = True
             return None
 
     def match_by_fuzzy(

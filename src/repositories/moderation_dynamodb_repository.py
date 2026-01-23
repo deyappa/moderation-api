@@ -3,12 +3,29 @@ Repository para guardar resultados de moderación en DynamoDB
 """
 import uuid
 from datetime import datetime
-from typing import Dict, List, Optional
+from decimal import Decimal
+from typing import Any, Dict, List, Optional
 import boto3
 import pandas as pd
 
 from src.config.settings import settings
 from src.config.logger import logger
+
+
+def dynamodb_cast(value: Any) -> Any:
+    """
+    Convierte floats a Decimal recursivamente para DynamoDB.
+    DynamoDB no acepta float, requiere Decimal para números decimales.
+    """
+    if isinstance(value, float):
+        return Decimal(str(value))
+    if isinstance(value, dict):
+        return {k: dynamodb_cast(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [dynamodb_cast(v) for v in value]
+    if isinstance(value, tuple):
+        return [dynamodb_cast(v) for v in value]
+    return value
 
 
 class ModerationDynamoDBRepository:
@@ -70,11 +87,16 @@ class ModerationDynamoDBRepository:
         with self.results_table.batch_writer() as batch:
             for _, row in results_df.iterrows():
                 try:
+                    date_str = str(row.get("date", datetime.now().strftime("%Y-%m-%d")))
+                    sk_value = f"RESULT#{timestamp}"
                     item = {
                         "PK": f"TICKET#{row['ticketId']}",
-                        "SK": f"RESULT#{timestamp}",
+                        "SK": sk_value,
                         "GSI1PK": f"USER#{row.get('userId', 'unknown')}",
-                        "GSI1SK": f"DATE#{row.get('date', datetime.now().strftime('%Y-%m-%d'))}",
+                        "GSI1SK": f"DATE#{date_str}",
+                        # GSI2 para queries eficientes por fecha
+                        "GSI2PK": f"DATE#{date_str}",
+                        "GSI2SK": sk_value,
                         # Información del ticket
                         "ticketId": str(row["ticketId"]),
                         "userId": str(row.get("userId", "unknown")),
@@ -93,6 +115,8 @@ class ModerationDynamoDBRepository:
 
                     # Limpiar None values (DynamoDB no acepta None directamente)
                     item = {k: v for k, v in item.items() if v is not None}
+                    # Convertir floats a Decimal para DynamoDB
+                    item = dynamodb_cast(item)
 
                     batch.put_item(Item=item)
                     count += 1
@@ -125,14 +149,19 @@ class ModerationDynamoDBRepository:
         with self.results_table.batch_writer() as batch:
             for _, row in eans_df.iterrows():
                 try:
+                    date_str = str(row.get("date", datetime.now().strftime("%Y-%m-%d")))
+                    sk_value = f"EAN#{timestamp}#{row.get('ean_original', 'unknown')}"
                     item = {
                         "PK": f"TICKET#{row['ticketId']}",
-                        "SK": f"EAN#{timestamp}#{row.get('ean_original', 'unknown')}",
-                        "GSI1PK": f"DATE#{row.get('date', datetime.now().strftime('%Y-%m-%d'))}",
+                        "SK": sk_value,
+                        "GSI1PK": f"DATE#{date_str}",
                         "GSI1SK": f"EAN_VALID#{row.get('ean_valido', False)}",
+                        # GSI2 para queries eficientes por fecha
+                        "GSI2PK": f"DATE#{date_str}",
+                        "GSI2SK": sk_value,
                         # Información del ticket
                         "ticketId": str(row["ticketId"]),
-                        "date": str(row.get("date", datetime.now().strftime("%Y-%m-%d"))),
+                        "date": date_str,
                         # EAN normalizado
                         "ean_original": str(row.get("ean_original", "")),
                         "ean_normalized": str(row.get("ean_normalizado", "")),
@@ -144,6 +173,8 @@ class ModerationDynamoDBRepository:
 
                     # Limpiar valores vacíos
                     item = {k: v for k, v in item.items() if v not in [None, "", "nan"]}
+                    # Convertir floats a Decimal para DynamoDB
+                    item = dynamodb_cast(item)
 
                     batch.put_item(Item=item)
                     count += 1
@@ -202,6 +233,8 @@ class ModerationDynamoDBRepository:
 
             # Limpiar None values
             item = {k: v for k, v in item.items() if v is not None}
+            # Convertir floats a Decimal para DynamoDB
+            item = dynamodb_cast(item)
 
             self.batches_table.put_item(Item=item)
 
@@ -262,6 +295,8 @@ class ModerationDynamoDBRepository:
 
             # Limpiar None values
             item = {k: v for k, v in item.items() if v is not None}
+            # Convertir floats a Decimal para DynamoDB
+            item = dynamodb_cast(item)
 
             self.audit_table.put_item(Item=item)
 
@@ -338,11 +373,15 @@ class ModerationDynamoDBRepository:
         }
 
         try:
-            # Consultar usando GSI1 (por fecha)
+            # Usar GSI2 para queries eficientes por fecha
+            # GSI2PK = DATE#YYYY-MM-DD, GSI2SK = SK (RESULT#... o EAN#...)
             response = self.results_table.query(
-                IndexName="GSI1",
-                KeyConditionExpression="GSI1SK = :date",
-                ExpressionAttributeValues={":date": f"DATE#{date}"},
+                IndexName="GSI2",
+                KeyConditionExpression="GSI2PK = :date AND begins_with(GSI2SK, :result_prefix)",
+                ExpressionAttributeValues={
+                    ":date": f"DATE#{date}",
+                    ":result_prefix": "RESULT#",
+                },
             )
 
             items = response.get("Items", [])
@@ -477,6 +516,8 @@ class ModerationDynamoDBRepository:
                 "corrected_by": moderator_id,
                 "corrected_at": timestamp,
             }
+            # Convertir floats a Decimal para DynamoDB
+            item = dynamodb_cast(item)
 
             self.results_table.put_item(Item=item)
 

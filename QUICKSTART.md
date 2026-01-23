@@ -21,7 +21,16 @@ git clone https://github.com/deyappa/moderation-api.git
 cd moderation-api
 ```
 
-### 2. Crear entorno virtual de Python
+### 2. Instalar dependencias
+
+**Opción A: Con Poetry (Recomendado) ⭐**
+
+```bash
+# Poetry instala todo automáticamente (crea el venv por vos)
+poetry install
+```
+
+**Opción B: Con pip (Legacy)**
 
 ```bash
 # Crear entorno virtual
@@ -33,17 +42,14 @@ source .venv/bin/activate
 
 # En Windows:
 .venv\Scripts\activate
-```
 
-**Nota:** Verás `(.venv)` al inicio de tu terminal cuando esté activado.
-
-### 3. Instalar dependencias
-
-```bash
+# Instalar dependencias
 pip install -r requirements.txt
 ```
 
 Esto tomará ~2 minutos la primera vez.
+
+**Nota:** Si usas pip, verás `(.venv)` al inicio de tu terminal cuando esté activado.
 
 ### 4. Configurar credenciales AWS
 
@@ -71,6 +77,10 @@ AWS_SECRET_ACCESS_KEY=abc123...tu_secret_key_real_aqui
 ### 5. Verificar que funciona
 
 ```bash
+# Con Poetry (recomendado)
+poetry run python -m src.cli info
+
+# O con pip (si activaste el venv)
 python -m src.cli info
 ```
 
@@ -94,25 +104,30 @@ Deberías ver:
 
 ## 🎬 Uso Diario
 
-### Antes de cada sesión: Activar entorno
+### Antes de cada sesión
 
+**Con Poetry (no necesitas activar nada):**
 ```bash
 cd moderation-api
+poetry run python -m src.cli process-day
+```
 
-# Activar entorno (SIEMPRE hacer esto primero)
-# Mac/Linux:
-source .venv/bin/activate
-
-# Windows:
-.venv\Scripts\activate
+**Con pip (debes activar el venv):**
+```bash
+cd moderation-api
+source .venv/bin/activate  # Mac/Linux
+# .venv\Scripts\activate   # Windows
+python -m src.cli process-day
 ```
 
 ### Comandos Principales
 
+Los ejemplos usan `poetry run`. Si usas pip con venv activado, omite `poetry run`.
+
 #### 1. Procesar tickets del día anterior
 
 ```bash
-python -m src.cli process-day
+poetry run python -m src.cli process-day
 ```
 
 Esto:
@@ -218,8 +233,32 @@ Asegúrate de que las líneas de AWS_ACCESS_KEY_ID y AWS_SECRET_ACCESS_KEY tenga
 **Solución:** Prueba con otra fecha donde sepas que hay tickets:
 
 ```bash
-python -m src.cli process-day --date 2026-01-18
+poetry run python -m src.cli process-day 2026-01-18
 ```
+
+### Crash o Segfault en macOS (FAISS/Embeddings)
+
+**Síntomas:**
+- El proceso se cuelga sin mensaje de error
+- `Segmentation fault: 11`
+- Crashes aleatorios durante el matching de productos
+
+**Causa:** Conflictos entre librerías de threading (OpenMP, BLAS, Accelerate) en macOS.
+
+**Solución:** El CLI ya configura threads automáticamente, pero si usas scripts propios:
+
+```bash
+# Agregar antes de ejecutar
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export VECLIB_MAXIMUM_THREADS=1
+
+# Luego ejecutar
+poetry run python mi_script.py
+```
+
+**Nota:** El CLI (`src/cli.py`) ya hace esto automáticamente. Solo necesitas los exports si escribís scripts propios que usen embeddings/FAISS.
 
 ---
 
@@ -241,18 +280,20 @@ cd moderation-api
 # Descargar últimos cambios
 git pull
 
-# Activar entorno
-source .venv/bin/activate
+# Actualizar dependencias
+# Con Poetry (recomendado):
+poetry install
 
-# Actualizar dependencias (por si hubo cambios)
+# Con pip:
+source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
 ### Ver ayuda de comandos
 
 ```bash
-python -m src.cli --help
-python -m src.cli process-day --help
+poetry run python -m src.cli --help
+poetry run python -m src.cli process-day --help
 ```
 
 ---
@@ -410,7 +451,7 @@ Método:     embedding_faiss
 Abre una interfaz web amigable para revisar casos problemáticos:
 
 ```bash
-streamlit run streamlit_app.py
+poetry run streamlit run streamlit_app.py
 ```
 
 **Se abrirá automáticamente en tu navegador:** `http://localhost:8501`
@@ -438,41 +479,38 @@ streamlit run streamlit_app.py
 
 ```bash
 # 1. Ver que la configuración esté bien
-python -m src.cli info
+poetry run python -m src.cli info
 
 # 2. Pre-cargar archivos (opcional)
-python -m src.cli preload-cache
+poetry run python -m src.cli preload-cache
 
 # 3. Procesar tickets
-python -m src.cli process-day
+poetry run python -m src.cli process-day
 ```
 
 ### Uso Diario
 
 ```bash
-# Activar entorno
-source .venv/bin/activate
-
-# Procesar día anterior
-python -m src.cli process-day
+# Procesar día anterior (Poetry se encarga del venv)
+poetry run python -m src.cli process-day
 
 # Ver reportes en: output/YYYY_MM_DD/
 
 # Abrir dashboard para revisar casos manualmente (opcional)
-streamlit run streamlit_app.py
+poetry run streamlit run streamlit_app.py
 ```
 
 ### Si Algo Falla
 
 ```bash
 # Verificar configuración
-python -m src.cli info
+poetry run python -m src.cli info
 
 # Ver estado del cache
-python -m src.cli cache-info
+poetry run python -m src.cli cache-info
 
 # Intentar con matching básico
-python -m src.cli process-day --basic-matching
+poetry run python -m src.cli process-day --basic
 ```
 
 ---
@@ -484,11 +522,11 @@ Interfaz web amigable para revisar casos problemáticos.
 ### Iniciar Dashboard
 
 ```bash
-# Activar entorno
-source .venv/bin/activate  # Mac/Linux
-# .venv\Scripts\activate   # Windows
+# Con Poetry (recomendado)
+poetry run streamlit run streamlit_app.py
 
-# Iniciar dashboard
+# Con pip (primero activar venv)
+source .venv/bin/activate  # Mac/Linux
 streamlit run streamlit_app.py
 
 # Se abre automáticamente en: http://localhost:8501
@@ -712,8 +750,11 @@ Resultados (5):
 
 **1. Iniciar Dashboard**
 ```bash
-source .venv/bin/activate
-streamlit run streamlit_app.py
+# Con Poetry
+poetry run streamlit run streamlit_app.py
+
+# Con pip
+source .venv/bin/activate && streamlit run streamlit_app.py
 ```
 
 **2. Preparar Workspace**
@@ -754,14 +795,15 @@ streamlit run streamlit_app.py
 
 ### Error: "ModuleNotFoundError: No module named 'streamlit'"
 
-**Problema:** Streamlit no está instalado.
+**Problema:** Streamlit no está instalado o el venv no está activo.
 
 **Solución:**
 ```bash
-# Activar entorno
-source .venv/bin/activate
+# Con Poetry (reinstala todo)
+poetry install
 
-# Reinstalar dependencias
+# Con pip (activar venv primero)
+source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
@@ -831,16 +873,16 @@ streamlit run streamlit_app.py
 **Solución 1:**
 ```bash
 # Pre-cargar antes usando CLI
-python -m src.cli preload-cache
+poetry run python -m src.cli preload-cache
 
 # Luego abrir dashboard
-streamlit run streamlit_app.py
+poetry run streamlit run streamlit_app.py
 ```
 
 **Solución 2:**
 ```bash
 # Verificar configuración AWS
-python -m src.cli info
+poetry run python -m src.cli info
 
 # Verificar que tengas credenciales válidas en .env
 cat .env | grep AWS_ACCESS_KEY_ID
@@ -859,10 +901,10 @@ cat .env | grep AWS_ACCESS_KEY_ID
 **1. Pre-carga el catálogo al inicio de la sesión**
 ```bash
 # Antes de abrir dashboard
-python -m src.cli preload-cache
+poetry run python -m src.cli preload-cache
 
 # Luego abrir dashboard
-streamlit run streamlit_app.py
+poetry run streamlit run streamlit_app.py
 ```
 - Hace todo más rápido
 - Solo necesitas hacerlo 1 vez
@@ -1086,7 +1128,7 @@ python -m src.cli process-day 2026-01-19
 #### Paso 1: Probar con DRY-RUN (matching básico)
 ```bash
 # Primera prueba - matching básico (rápido, sin IA)
-python -m src.cli process-day 2026-01-19 --dryrun --basic
+poetry run python -m src.cli process-day 2026-01-19 --dryrun --basic
 
 # Revisar reportes generados
 ls -lh output/2026_01_19/
@@ -1095,7 +1137,7 @@ ls -lh output/2026_01_19/
 #### Paso 2: Probar con Embeddings (si funciona el básico)
 ```bash
 # Matching avanzado (con IA) - todavía sin escribir nada
-python -m src.cli process-day 2026-01-19 --dryrun
+poetry run python -m src.cli process-day 2026-01-19 --dryrun
 
 # Comparar calidad de matching vs básico
 ```
@@ -1103,13 +1145,13 @@ python -m src.cli process-day 2026-01-19 --dryrun
 #### Paso 3: Primera Ejecución Real (SAFE)
 ```bash
 # Modo SAFE - guarda en tablas de moderación pero NO modifica bills
-python -m src.cli process-day 2026-01-19 --safe
+poetry run python -m src.cli process-day 2026-01-19 --safe
 ```
 
 #### Paso 4: Revisar en Dashboard
 ```bash
 # Abrir dashboard para revisión manual
-streamlit run streamlit_app.py
+poetry run streamlit run streamlit_app.py
 
 # Los moderadores revisan y aprueban/rechazan
 # El dashboard actualiza bills con las decisiones manuales

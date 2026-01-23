@@ -11,7 +11,9 @@ Sistema de moderación automatizada de tickets de cashback. Refactorización del
 - [Uso](#uso)
 - [Arquitectura](#arquitectura)
 - [Desarrollo](#desarrollo)
+- [Gestión de Dependencias](#-gestión-de-dependencias)
 - [Testing](#testing)
+- [Troubleshooting](#-soporte-y-troubleshooting)
 
 ---
 
@@ -39,7 +41,32 @@ Sistema de moderación automatizada de tickets de cashback. Refactorización del
 
 ## 🚀 Instalación Rápida
 
-### Setup en 5 minutos
+### Flujo A: Poetry (Recomendado) ⭐
+
+Poetry es el gestor de dependencias oficial del proyecto. Garantiza versiones exactas y reproducibles.
+
+```bash
+# 1. Clonar el repositorio
+git clone https://github.com/deyappa/moderation-api.git
+cd moderation-api
+
+# 2. Instalar dependencias (Poetry crea el venv automáticamente)
+poetry install
+
+# 3. Configurar credenciales AWS
+cp .env.example .env
+nano .env  # Editar con tus credenciales AWS
+
+# 4. Verificar que funciona
+poetry run python -m src.cli info
+
+# 5. ¡Listo! Procesar tickets
+poetry run python -m src.cli process-day 2026-01-15 --dryrun
+```
+
+### Flujo B: pip + venv (Legacy)
+
+Funciona, pero **solo es confiable si `requirements.txt` está sincronizado con Poetry**.
 
 ```bash
 # 1. Clonar el repositorio
@@ -66,6 +93,8 @@ python -m src.cli info
 # 7. ¡Listo! Procesar tickets
 python -m src.cli process-day
 ```
+
+> ⚠️ **Importante:** Si usas el Flujo B, asegúrate de que `requirements.txt` esté actualizado. Ver sección [Gestión de Dependencias](#-gestión-de-dependencias).
 
 **Nota para moderadores:** Ver [QUICKSTART.md](QUICKSTART.md) para guía paso a paso con capturas de pantalla.
 
@@ -112,7 +141,7 @@ ENVIRONMENT=development
 ### Verificar Configuración
 
 ```bash
-python -m src.cli info
+poetry run python -m src.cli info
 ```
 
 Deberías ver:
@@ -135,21 +164,27 @@ Deberías ver:
 
 ## 🎯 Uso
 
-### Activar Entorno Virtual (Siempre primero)
+### Con Poetry (Recomendado)
 
-Antes de ejecutar cualquier comando, asegúrate de activar el entorno virtual:
+No necesitas activar el entorno virtual. Usa `poetry run` antes de cada comando:
 
 ```bash
 cd moderation-api
-
-# Mac/Linux
-source .venv/bin/activate
-
-# Windows
-.venv\Scripts\activate
+poetry run python -m src.cli process-day
 ```
 
-Verás `(.venv)` al inicio de tu terminal cuando esté activo.
+### Con venv Tradicional
+
+Activa el entorno virtual antes de ejecutar comandos:
+
+```bash
+cd moderation-api
+source .venv/bin/activate  # Mac/Linux
+# .venv\Scripts\activate   # Windows
+
+# Verás (.venv) al inicio de tu terminal
+python -m src.cli process-day
+```
 
 ### Comandos Principales
 
@@ -157,21 +192,25 @@ Verás `(.venv)` al inicio de tu terminal cuando esté activo.
 
 ```bash
 # Procesar tickets del día anterior (automático)
-python -m src.cli process-day
+poetry run python -m src.cli process-day
 
 # Procesar fecha específica
-python -m src.cli process-day --date 2026-01-18
+poetry run python -m src.cli process-day 2026-01-18
+
+# Modo dry-run (no escribe en DynamoDB/S3)
+poetry run python -m src.cli process-day 2026-01-18 --dryrun
 
 # Opciones para procesar más rápido
-python -m src.cli process-day --skip-duplicates  # Omitir duplicados
-python -m src.cli process-day --skip-eans        # Omitir normalización EANs
+poetry run python -m src.cli process-day --skip-duplicates  # Omitir duplicados
+poetry run python -m src.cli process-day --skip-eans        # Omitir normalización EANs
+poetry run python -m src.cli process-day --basic            # Sin embeddings/FAISS
 ```
 
 #### 2. Dashboard de Revisión (Streamlit)
 
 ```bash
 # Iniciar dashboard web para revisión manual
-streamlit run streamlit_app.py
+poetry run streamlit run streamlit_app.py
 
 # El dashboard se abrirá en http://localhost:8501
 ```
@@ -235,23 +274,23 @@ Promociones aplicadas:         342
 
 ```bash
 # Ver configuración del sistema
-python -m src.cli info
+poetry run python -m src.cli info
 
 # Ver estado del cache de embeddings
-python -m src.cli cache-info
+poetry run python -m src.cli cache-info
 
 # Pre-cargar catálogo y modelos desde S3
-python -m src.cli preload-cache
+poetry run python -m src.cli preload-cache
 
 # Probar matching de un producto
-python -m src.cli test-matching "leche entera la serenisima"
+poetry run python -m src.cli test-matching "leche entera la serenisima"
 
 # Descargar reportes de S3
-python -m src.cli download-reports --date 2026-01-18
+poetry run python -m src.cli download-reports --date 2026-01-18
 
 # Ver ayuda
-python -m src.cli --help
-python -m src.cli process-day --help
+poetry run python -m src.cli --help
+poetry run python -m src.cli process-day --help
 ```
 
 ---
@@ -423,31 +462,31 @@ moderation-api/
 ### Setup de Desarrollo
 
 ```bash
-# 1. Activar entorno virtual
-source .venv/bin/activate
+# Con Poetry - instala todo incluyendo dev dependencies
+poetry install
 
-# 2. Instalar dependencias de desarrollo
-pip install pytest pytest-cov black isort flake8 mypy ipython
+# O agregar herramientas de dev manualmente
+poetry add --group dev pytest pytest-cov black isort flake8 mypy ipython
 ```
 
 ### Formatear Código
 
 ```bash
 # Formatear con black
-black src/ tests/
+poetry run black src/ tests/
 
 # Ordenar imports con isort
-isort src/ tests/
+poetry run isort src/ tests/
 ```
 
 ### Verificar Código
 
 ```bash
 # Lint con flake8
-flake8 src/ tests/
+poetry run flake8 src/ tests/
 
 # Type checking con mypy
-mypy src/
+poetry run mypy src/
 ```
 
 ### Actualizar Código
@@ -456,11 +495,8 @@ mypy src/
 # Descargar últimos cambios
 git pull
 
-# Activar entorno
-source .venv/bin/activate
-
-# Actualizar dependencias si hay cambios
-pip install -r requirements.txt
+# Sincronizar dependencias con el lock actualizado
+poetry install
 ```
 
 ### Trabajar en Nueva Feature
@@ -471,11 +507,11 @@ git checkout -b feature/mi-feature
 
 # Hacer cambios...
 # Probar localmente
-python -m src.cli process-day --date 2026-01-15
+poetry run python -m src.cli process-day --date 2026-01-15
 
 # Formatear código
-black src/
-isort src/
+poetry run black src/
+poetry run isort src/
 
 # Commit
 git add .
@@ -487,22 +523,96 @@ git push origin feature/mi-feature
 
 ---
 
+## 📦 Gestión de Dependencias
+
+Este proyecto usa **Poetry** para gestión de dependencias. Es importante entender cómo funciona para mantener el proyecto estable.
+
+### Comandos Poetry Útiles
+
+| Comando | Descripción |
+|---------|-------------|
+| `poetry install` | Crea o sincroniza el venv con las dependencias del lock |
+| `poetry add <paquete>` | Agrega una nueva dependencia |
+| `poetry add --group dev <paquete>` | Agrega dependencia de desarrollo |
+| `poetry remove <paquete>` | Elimina una dependencia |
+| `poetry update` | Actualiza todas las dependencias |
+| `poetry run <comando>` | Ejecuta comando en el venv correcto |
+| `poetry env list` | Lista entornos virtuales |
+| `poetry env info` | Info del entorno actual |
+| `poetry env remove python` | Borra el venv (para reinstalar limpio) |
+
+> 💡 **Nota:** `poetry run` **siempre** ejecuta en el venv correcto. No necesitas hacer `source activate` si usas `poetry run`.
+
+### Agregar una Nueva Dependencia
+
+Cuando necesites agregar una librería nueva:
+
+```bash
+# 1. Agregar con Poetry (actualiza pyproject.toml y poetry.lock)
+poetry add nombre-del-paquete
+
+# 2. IMPORTANTE: Exportar a requirements.txt para el Flujo B
+poetry export -f requirements.txt --output requirements.txt --without-hashes
+
+# 3. Commit ambos archivos
+git add pyproject.toml poetry.lock requirements.txt
+git commit -m "Add: nombre-del-paquete dependency"
+```
+
+### Mantener requirements.txt Sincronizado
+
+El archivo `requirements.txt` **debe generarse siempre desde Poetry**. Nunca lo edites manualmente.
+
+```bash
+# Cada vez que cambies dependencias, ejecuta:
+poetry export -f requirements.txt --output requirements.txt --without-hashes
+```
+
+**¿Por qué?** Poetry usa un lockfile (`poetry.lock`) que garantiza versiones exactas. Si editas `requirements.txt` manualmente, puedes romper la compatibilidad entre flujos.
+
+### Estructura de Archivos de Dependencias
+
+```
+moderation-api/
+├── pyproject.toml      # Definición de dependencias (fuente de verdad)
+├── poetry.lock         # Versiones exactas resueltas por Poetry
+└── requirements.txt    # Exportado de Poetry para compatibilidad pip
+```
+
+| Archivo | Editar manualmente | Propósito |
+|---------|-------------------|-----------|
+| `pyproject.toml` | ✅ Sí (o vía `poetry add`) | Define qué dependencias necesitas |
+| `poetry.lock` | ❌ No | Poetry lo genera automáticamente |
+| `requirements.txt` | ❌ No | Exportado para usuarios de pip |
+
+### Resolver Problemas de Dependencias
+
+```bash
+# Si hay conflictos, borrar lock y regenerar
+rm poetry.lock
+poetry lock
+poetry install
+
+# Si el venv está corrupto, recrearlo
+poetry env remove python
+poetry install
+```
+
+---
+
 ## 🧪 Testing
 
 ### Ejecutar Tests
 
 ```bash
-# Activar entorno
-source .venv/bin/activate
-
-# Ejecutar todos los tests
-pytest tests/ -v
+# Con Poetry (recomendado)
+poetry run pytest tests/ -v
 
 # Tests con coverage
-pytest tests/ -v --cov=src --cov-report=html
+poetry run pytest tests/ -v --cov=src --cov-report=html
 
 # Test específico
-pytest tests/test_ean_normalization.py -v
+poetry run pytest tests/test_ean_normalization.py -v
 ```
 
 ### Ver Reporte de Coverage
@@ -624,11 +734,8 @@ Atributos:
 ### Consultar DynamoDB
 
 ```bash
-# Activar entorno
-source .venv/bin/activate
-
-# Shell interactivo
-ipython
+# Shell interactivo con Poetry
+poetry run ipython
 
 # Consultar con boto3
 >>> import boto3
@@ -741,10 +848,14 @@ Ver estado completo en [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md)
 
 ### Problemas Comunes
 
-**Error: "No module named 'boto3'"**
+**Error: "No module named 'boto3'" o "No module named 'typer'"**
 ```bash
-# Asegúrate de activar el entorno virtual
-source .venv/bin/activate
+# Opción A: Con Poetry (recomendado)
+poetry install
+poetry run python -m src.cli info
+
+# Opción B: Con venv tradicional
+source .venv/bin/activate  # Asegúrate de activar el venv
 pip install -r requirements.txt
 ```
 
@@ -758,8 +869,73 @@ cat .env | grep AWS_ACCESS_KEY_ID
 **Error: "No tickets found for date"**
 ```bash
 # Prueba con otra fecha donde sepas que hay datos
-python -m src.cli process-day --date 2026-01-15
+poetry run python -m src.cli process-day --date 2026-01-15
 ```
+
+### Crashes y Segfaults en macOS (FAISS/Embeddings)
+
+Si experimentas crashes, segfaults o el proceso se cuelga al usar FAISS o sentence-transformers en macOS, es debido a conflictos entre librerías de threading (OpenMP, BLAS, Accelerate).
+
+**Síntomas:**
+- El proceso se cuelga sin mensaje de error
+- `Segmentation fault: 11`
+- Crashes aleatorios durante el matching de productos
+
+**Solución automática (ya implementada):**
+
+El CLI (`src/cli.py`) configura automáticamente los threads a 1 al inicio:
+
+```python
+# Ya está en cli.py - no necesitas hacer nada
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")  # macOS Accelerate
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+```
+
+**Solución manual (si usas scripts propios):**
+
+```bash
+# Antes de ejecutar cualquier script que use embeddings/FAISS:
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export VECLIB_MAXIMUM_THREADS=1
+export NUMEXPR_NUM_THREADS=1
+
+python mi_script.py
+```
+
+**¿Por qué pasa esto?**
+
+En macOS, cuando usas embeddings + numpy + torch + FAISS, se mezclan múltiples runtimes de threading:
+- OpenMP (libomp)
+- BLAS (Accelerate de Apple / OpenBLAS / MKL)
+- Threads internos de FAISS / numpy / torch
+
+Con más de 1 thread pueden ocurrir race conditions, deadlocks o segfaults. Forzando `THREADS=1` se elimina la paralelización y se estabiliza el proceso.
+
+**Nota sobre performance:**
+- Para un pipeline CLI batch, la estabilidad es más importante que la velocidad
+- El cuello de botella real suele ser I/O (DynamoDB, S3), no CPU
+- Una vez estable, puedes experimentar subiendo a 2-4 threads
+
+### Embeddings: Dimension Mismatch
+
+Si ves errores como "dimension mismatch" o el matching semántico no funciona:
+
+**Causa:** El modelo de embeddings debe coincidir con el que se usó para generar el catálogo.
+
+**Catálogo actual:** Generado con `paraphrase-multilingual-mpnet-base-v2` (768 dimensiones)
+
+**Verificar en los logs:**
+```
+✅ Modelo de embeddings cargado: paraphrase-multilingual-mpnet-base-v2 (dim=768)
+✅ Índice FAISS construido: X productos, dim=768
+```
+
+Si las dimensiones no coinciden (ej: modelo=384, catálogo=768), el matching fallará silenciosamente.
 
 **Para más ayuda:**
 - Ver [QUICKSTART.md](QUICKSTART.md) para guía detallada
@@ -800,13 +976,11 @@ Propiedad de Deyappa. Todos los derechos reservados.
 **¡Listo para empezar! 🚀**
 
 ```bash
-# Quick start (5 minutos)
+# Quick start con Poetry (recomendado)
 git clone https://github.com/deyappa/moderation-api.git
 cd moderation-api
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+poetry install
 cp .env.example .env
 nano .env  # Agregar credenciales AWS
-python -m src.cli process-day
+poetry run python -m src.cli process-day
 ```
