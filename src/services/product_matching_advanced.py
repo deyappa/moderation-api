@@ -39,6 +39,27 @@ class ProductMatchingAdvancedService:
         except ImportError:
             return False
 
+    def _resolve_column(self, df: pd.DataFrame, possible_names: List[str], default: str = None) -> Optional[str]:
+        """
+        Resuelve dinámicamente qué columna usar de una lista de posibles nombres.
+
+        Args:
+            df: DataFrame donde buscar la columna
+            possible_names: Lista de posibles nombres de columna (en orden de prioridad)
+            default: Valor por defecto si no se encuentra ninguna
+
+        Returns:
+            Nombre de la columna encontrada o default
+        """
+        for col in possible_names:
+            if col in df.columns:
+                return col
+        return default
+
+    # Listas de posibles nombres de columnas (orden de prioridad)
+    NAME_COLUMNS = ["product_name", "productName", "Nombre", "nombre", "name", "Name", "description", "descripcion", "itemName", "title"]
+    EAN_COLUMNS = ["ean", "ean_normalized", "ean_x", "ean_y", "eanOriginal", "EAN", "barcode", "gtin", "codigo_barras"]
+
     def _load_embedding_model(self):
         """
         Carga modelo de sentence-transformers para generar embeddings
@@ -133,10 +154,16 @@ class ProductMatchingAdvancedService:
         Returns:
             Dict con información del producto matched o None
         """
-        if "ean" not in catalog_df.columns:
+        # Resolver columna de EAN en el catálogo
+        ean_col = self._resolve_column(catalog_df, self.EAN_COLUMNS)
+        if ean_col is None:
             return None
 
-        matches = catalog_df[catalog_df["ean"] == ean]
+        # Normalizar EAN para comparación (string, sin espacios)
+        ean_normalized = str(ean).strip()
+        catalog_ean_normalized = catalog_df[ean_col].astype(str).str.strip()
+
+        matches = catalog_df[catalog_ean_normalized == ean_normalized]
 
         if matches.empty:
             return None
@@ -144,12 +171,13 @@ class ProductMatchingAdvancedService:
         # Retornar primera coincidencia
         match = matches.iloc[0]
 
+        # Resolver columna de nombre para el resultado
+        name_col = self._resolve_column(catalog_df, self.NAME_COLUMNS)
+
         return {
             "product_id": match.get("product_id", match.get("productId", None)),
-            "product_name": match.get(
-                "product_name", match.get("nombre", match.get("name", "N/A"))
-            ),
-            "brand": match.get("brand", match.get("marca", "N/A")),
+            "product_name": match.get(name_col, "N/A") if name_col else "N/A",
+            "brand": match.get("brand", match.get("marca", match.get("Marca", "N/A"))),
             "ean": ean,
             "match_method": "ean_exact",
             "match_confidence": 100,
@@ -211,16 +239,17 @@ class ProductMatchingAdvancedService:
             # Obtener producto del catálogo
             matched_product = self._catalog_df.iloc[best_idx]
 
+            # Resolver columnas dinámicamente
+            name_col = self._resolve_column(self._catalog_df, self.NAME_COLUMNS)
+            ean_col = self._resolve_column(self._catalog_df, self.EAN_COLUMNS)
+
             return {
                 "product_id": matched_product.get(
                     "product_id", matched_product.get("productId", None)
                 ),
-                "product_name": matched_product.get(
-                    "product_name",
-                    matched_product.get("nombre", matched_product.get("name", "N/A")),
-                ),
-                "brand": matched_product.get("brand", matched_product.get("marca", "N/A")),
-                "ean": matched_product.get("ean", None),
+                "product_name": matched_product.get(name_col, "N/A") if name_col else "N/A",
+                "brand": matched_product.get("brand", matched_product.get("marca", matched_product.get("Marca", "N/A"))),
+                "ean": matched_product.get(ean_col, None) if ean_col else None,
                 "match_method": "embedding_faiss",
                 "match_confidence": int(confidence),
                 "match_score": float(best_distance),
@@ -252,12 +281,8 @@ class ProductMatchingAdvancedService:
         if catalog_df.empty:
             return None
 
-        # Columna de nombre puede variar
-        name_col = None
-        for col in ["product_name", "nombre", "name", "descripcion"]:
-            if col in catalog_df.columns:
-                name_col = col
-                break
+        # Columna de nombre puede variar - usar resolver dinámico
+        name_col = self._resolve_column(catalog_df, self.NAME_COLUMNS)
 
         if name_col is None:
             return None
@@ -339,61 +364,218 @@ class ProductMatchingAdvancedService:
         Returns:
             DataFrame con resultados del matching
         """
-        results = []
-        matched_count = 0
-        not_matched_count = 0
+        # ============== DIAGNÓSTICO - INICIO ==============
+        logger.info("=" * 60)
+        logger.info("🔍 DIAGNÓSTICO DE DATOS PARA MATCHING")
+        logger.info("=" * 60)
 
-        name_col = "product_name" if "product_name" in items_df.columns else "nombre"
-        ean_col = "ean" if "ean" in items_df.columns else "ean_normalized"
+        # Columnas disponibles
+        logger.info(f"📋 items_df.columns: {items_df.columns.tolist()}")
+        logger.info(f"📋 catalog_df.columns: {catalog_df.columns.tolist()}")
+        logger.info(f"📊 items_df shape: {items_df.shape}")
+        logger.info(f"📊 catalog_df shape: {catalog_df.shape}")
+
+        # Detectar columnas de nombre (ampliado)
+        possible_name_cols = ["product_name", "productName", "nombre", "name", "description", "descripcion", "itemName", "title"]
+        found_name_cols = [col for col in possible_name_cols if col in items_df.columns]
+        logger.info(f"🏷️  Columnas de nombre encontradas en items_df: {found_name_cols}")
+
+        # Detectar columnas de EAN (ampliado)
+        possible_ean_cols = ["ean", "ean_normalized", "eanOriginal", "barcode", "gtin", "EAN", "codigo_barras"]
+        found_ean_cols = [col for col in possible_ean_cols if col in items_df.columns]
+        logger.info(f"🔢 Columnas de EAN encontradas en items_df: {found_ean_cols}")
+
+        # Lo mismo para catálogo
+        found_catalog_name_cols = [col for col in possible_name_cols if col in catalog_df.columns]
+        found_catalog_ean_cols = [col for col in possible_ean_cols if col in catalog_df.columns]
+        logger.info(f"🏷️  Columnas de nombre en catalog_df: {found_catalog_name_cols}")
+        logger.info(f"🔢 Columnas de EAN en catalog_df: {found_catalog_ean_cols}")
+
+        # Análisis de datos vacíos
+        logger.info("-" * 40)
+        logger.info("📊 ANÁLISIS DE DATOS VACÍOS")
+
+        for col in found_name_cols[:2]:  # Solo primeras 2 columnas encontradas
+            empty_pct = (items_df[col].fillna("").astype(str).str.strip() == "").mean() * 100
+            logger.info(f"   items_df['{col}'] vacíos: {empty_pct:.1f}%")
+            # Mostrar samples no vacíos
+            non_empty = items_df[col].dropna().astype(str).str.strip()
+            non_empty = non_empty[non_empty != ""]
+            if len(non_empty) > 0:
+                logger.info(f"   Samples de '{col}': {non_empty.head(5).tolist()}")
+            else:
+                logger.warning(f"   ⚠️  TODAS las filas de '{col}' están vacías!")
+
+        for col in found_ean_cols[:2]:
+            empty_pct = (items_df[col].fillna("").astype(str).str.strip() == "").mean() * 100
+            logger.info(f"   items_df['{col}'] vacíos: {empty_pct:.1f}%")
+            non_empty = items_df[col].dropna().astype(str).str.strip()
+            non_empty = non_empty[non_empty != ""]
+            if len(non_empty) > 0:
+                logger.info(f"   Samples de '{col}': {non_empty.head(5).tolist()}")
+
+        # Tipos de datos de EAN (string vs numérico)
+        if found_ean_cols:
+            ean_col_check = found_ean_cols[0]
+            logger.info(f"   Tipo de items_df['{ean_col_check}']: {items_df[ean_col_check].dtype}")
+        if found_catalog_ean_cols:
+            ean_col_check = found_catalog_ean_cols[0]
+            logger.info(f"   Tipo de catalog_df['{ean_col_check}']: {catalog_df[ean_col_check].dtype}")
+
+        logger.info("=" * 60)
+        # ============== DIAGNÓSTICO - FIN ==============
+
+        # Usar resolver dinámico para encontrar las columnas correctas
+        name_col = self._resolve_column(items_df, self.NAME_COLUMNS)
+        ean_col = self._resolve_column(items_df, self.EAN_COLUMNS)
+
+        # Log de columnas elegidas
+        logger.info(f"⚙️  Columna de nombre elegida: '{name_col}' (existe: {name_col is not None})")
+        logger.info(f"⚙️  Columna de EAN elegida: '{ean_col}' (existe: {ean_col is not None})")
+
+        if name_col is None:
+            logger.error("❌ No se encontró columna de nombre en items_df. Columnas disponibles: %s", items_df.columns.tolist())
+            return pd.DataFrame()
 
         total_items = len(items_df)
-        logger.info(f"   🔄 Procesando {total_items} items para matching...")
+        logger.info(f"   🔄 Procesando {total_items} items para matching (BATCH MODE)...")
 
-        for idx, row in items_df.iterrows():
-            ean = row.get(ean_col, None)
-            product_name = row.get(name_col, "")
-
-            match = self.match_product(ean, product_name, catalog_df)
-
-            result = {
+        # Inicializar resultados con valores por defecto
+        results = []
+        for idx in items_df.index:
+            results.append({
                 "original_index": idx,
-                "input_ean": ean,
-                "input_name": product_name,
-            }
+                "input_ean": None,
+                "input_name": "",
+                "matched": False,
+                "product_id": None,
+                "matched_name": None,
+                "matched_brand": None,
+                "matched_ean": None,
+                "match_method": None,
+                "match_confidence": 0,
+                "match_score": 0.0,
+            })
 
-            if match:
-                matched_count += 1
-                result.update(
-                    {
+        # Crear mapeo de índice original a posición en results
+        idx_to_pos = {idx: pos for pos, idx in enumerate(items_df.index)}
+
+        # Extraer nombres y EANs
+        names = items_df[name_col].fillna("").astype(str).str.strip().tolist()
+        eans = items_df[ean_col].fillna("").astype(str).str.strip().tolist() if ean_col else [""] * total_items
+
+        # Actualizar input_ean e input_name en results
+        for pos, (idx, name, ean) in enumerate(zip(items_df.index, names, eans)):
+            results[pos]["input_ean"] = ean if ean else None
+            results[pos]["input_name"] = name
+
+        matched_count = 0
+        ean_matched = 0
+        embedding_matched = 0
+
+        # ============== PASO 1: Matching por EAN (batch) ==============
+        catalog_ean_col = self._resolve_column(catalog_df, self.EAN_COLUMNS)
+        catalog_name_col = self._resolve_column(catalog_df, self.NAME_COLUMNS)
+
+        if catalog_ean_col:
+            logger.info("   🔢 Paso 1: Matching por EAN...")
+            catalog_ean_normalized = catalog_df[catalog_ean_col].astype(str).str.strip()
+            ean_lookup = {}
+            for cat_idx, cat_ean in enumerate(catalog_ean_normalized):
+                if cat_ean and cat_ean not in ean_lookup:
+                    ean_lookup[cat_ean] = cat_idx
+
+            for pos, ean in enumerate(eans):
+                if ean and ean in ean_lookup:
+                    cat_idx = ean_lookup[ean]
+                    matched_product = catalog_df.iloc[cat_idx]
+                    results[pos].update({
                         "matched": True,
-                        "product_id": match["product_id"],
-                        "matched_name": match["product_name"],
-                        "matched_brand": match["brand"],
-                        "matched_ean": match["ean"],
-                        "match_method": match["match_method"],
-                        "match_confidence": match["match_confidence"],
-                        "match_score": match["match_score"],
-                    }
-                )
+                        "product_id": matched_product.get("product_id", matched_product.get("productId", None)),
+                        "matched_name": matched_product.get(catalog_name_col, "N/A") if catalog_name_col else "N/A",
+                        "matched_brand": matched_product.get("brand", matched_product.get("marca", matched_product.get("Marca", "N/A"))),
+                        "matched_ean": ean,
+                        "match_method": "ean_exact",
+                        "match_confidence": 100,
+                        "match_score": 1.0,
+                    })
+                    matched_count += 1
+                    ean_matched += 1
+
+            logger.info(f"      ✅ EAN matches: {ean_matched}")
+        else:
+            logger.info("   ⚠️  Catálogo sin columna EAN, saltando matching por EAN")
+
+        # ============== PASO 2: Matching por embeddings (batch) ==============
+        # Identificar items sin match que necesitan embedding
+        pending_indices = [pos for pos, r in enumerate(results) if not r["matched"] and names[pos]]
+
+        if pending_indices:
+            logger.info(f"   🧠 Paso 2: Matching por embeddings ({len(pending_indices)} items pendientes)...")
+
+            # Construir índice FAISS si no existe
+            self._build_faiss_index()
+            self._load_embedding_model()
+
+            if self._faiss_index is not None and self._embedding_model is not None:
+                try:
+                    import faiss
+
+                    # Obtener nombres pendientes
+                    pending_names = [names[pos] for pos in pending_indices]
+
+                    # Encode en BATCH (la optimización clave!)
+                    logger.info(f"      📥 Encoding {len(pending_names)} nombres en batch...")
+                    query_embeddings = self._embedding_model.encode(
+                        pending_names,
+                        batch_size=128,
+                        convert_to_numpy=True,
+                        normalize_embeddings=True,
+                        show_progress_bar=True
+                    ).astype("float32")
+
+                    # Búsqueda en FAISS en batch
+                    logger.info(f"      🔍 Buscando en FAISS...")
+                    min_confidence = 0.70
+                    distances, indices = self._faiss_index.search(query_embeddings, 1)
+
+                    # Procesar resultados
+                    for i, pos in enumerate(pending_indices):
+                        best_distance = distances[i][0]
+                        best_idx = indices[i][0]
+                        confidence = float(best_distance) * 100
+
+                        if confidence >= (min_confidence * 100):
+                            matched_product = self._catalog_df.iloc[best_idx]
+                            cat_name_col = self._resolve_column(self._catalog_df, self.NAME_COLUMNS)
+                            cat_ean_col = self._resolve_column(self._catalog_df, self.EAN_COLUMNS)
+
+                            results[pos].update({
+                                "matched": True,
+                                "product_id": matched_product.get("product_id", matched_product.get("productId", None)),
+                                "matched_name": matched_product.get(cat_name_col, "N/A") if cat_name_col else "N/A",
+                                "matched_brand": matched_product.get("brand", matched_product.get("marca", matched_product.get("Marca", "N/A"))),
+                                "matched_ean": matched_product.get(cat_ean_col, None) if cat_ean_col else None,
+                                "match_method": "embedding_faiss",
+                                "match_confidence": int(confidence),
+                                "match_score": float(best_distance),
+                            })
+                            matched_count += 1
+                            embedding_matched += 1
+
+                    logger.info(f"      ✅ Embedding matches: {embedding_matched}")
+
+                except Exception as e:
+                    logger.error(f"❌ Error en batch embedding matching: {e}")
             else:
-                not_matched_count += 1
-                result.update(
-                    {
-                        "matched": False,
-                        "product_id": None,
-                        "matched_name": None,
-                        "matched_brand": None,
-                        "matched_ean": None,
-                        "match_method": None,
-                        "match_confidence": 0,
-                        "match_score": 0.0,
-                    }
-                )
+                logger.warning("   ⚠️  Modelo de embeddings o índice FAISS no disponible")
 
-            results.append(result)
+        not_matched_count = total_items - matched_count
 
-        # Log resumen al final en lugar de cada item
+        # Log resumen
         logger.info(f"   ✅ Matching completado: {matched_count}/{total_items} productos matched ({not_matched_count} sin match)")
+        logger.info(f"      - Por EAN: {ean_matched}")
+        logger.info(f"      - Por embeddings: {embedding_matched}")
 
         return pd.DataFrame(results)
 

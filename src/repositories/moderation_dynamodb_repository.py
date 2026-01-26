@@ -89,17 +89,21 @@ class ModerationDynamoDBRepository:
                 try:
                     date_str = str(row.get("date", datetime.now().strftime("%Y-%m-%d")))
                     sk_value = f"RESULT#{timestamp}"
+                    user_id = str(row.get('userId', 'unknown'))
                     item = {
                         "PK": f"TICKET#{row['ticketId']}",
                         "SK": sk_value,
-                        "GSI1PK": f"USER#{row.get('userId', 'unknown')}",
+                        "GSI1PK": f"USER#{user_id}",
                         "GSI1SK": f"DATE#{date_str}",
                         # GSI2 para queries eficientes por fecha
                         "GSI2PK": f"DATE#{date_str}",
                         "GSI2SK": sk_value,
+                        # GSI3 para queries por usuario sin filtro de fecha
+                        "GSI3PK": f"USER#{user_id}",
+                        "GSI3SK": f"{timestamp}#{row['ticketId']}",
                         # Información del ticket
                         "ticketId": str(row["ticketId"]),
-                        "userId": str(row.get("userId", "unknown")),
+                        "userId": user_id,
                         "date": str(row.get("date", datetime.now().strftime("%Y-%m-%d"))),
                         # Resultado de moderación
                         "status": str(row.get("estado", "unknown")),
@@ -150,6 +154,7 @@ class ModerationDynamoDBRepository:
             for _, row in eans_df.iterrows():
                 try:
                     date_str = str(row.get("date", datetime.now().strftime("%Y-%m-%d")))
+                    user_id = str(row.get("userId", "unknown"))
                     sk_value = f"EAN#{timestamp}#{row.get('ean_original', 'unknown')}"
                     item = {
                         "PK": f"TICKET#{row['ticketId']}",
@@ -159,8 +164,12 @@ class ModerationDynamoDBRepository:
                         # GSI2 para queries eficientes por fecha
                         "GSI2PK": f"DATE#{date_str}",
                         "GSI2SK": sk_value,
+                        # GSI3 para queries por usuario
+                        "GSI3PK": f"USER#{user_id}",
+                        "GSI3SK": f"{timestamp}#{row['ticketId']}",
                         # Información del ticket
                         "ticketId": str(row["ticketId"]),
+                        "userId": user_id,
                         "date": date_str,
                         # EAN normalizado
                         "ean_original": str(row.get("ean_original", "")),
@@ -495,7 +504,7 @@ class ModerationDynamoDBRepository:
         self, ticket_id: str, moderator_id: str, correction_type: str, correction_data: Dict
     ):
         """
-        Guarda una corrección manual realizada por un moderador
+        Actualiza un registro existente con una corrección manual del moderador
 
         Args:
             ticket_id: ID del ticket corregido
@@ -506,32 +515,273 @@ class ModerationDynamoDBRepository:
         timestamp = datetime.now().isoformat()
 
         try:
-            # Guardar en moderation-results
-            item = {
-                "PK": f"TICKET#{ticket_id}",
-                "SK": f"CORRECTION#{timestamp}",
-                "ticketId": ticket_id,
-                "correction_type": correction_type,
-                "correction_data": correction_data,
-                "corrected_by": moderator_id,
-                "corrected_at": timestamp,
+            # Primero obtener el registro RESULT más reciente para este ticket
+            response = self.results_table.query(
+                KeyConditionExpression="PK = :pk AND begins_with(SK, :sk_prefix)",
+                ExpressionAttributeValues={
+                    ":pk": f"TICKET#{ticket_id}",
+                    ":sk_prefix": "RESULT#"
+                },
+                ScanIndexForward=False,  # Más reciente primero
+                Limit=1
+            )
+
+            items = response.get("Items", [])
+
+            if not items:
+                logger.warning(f"No se encontró registro RESULT para ticket {ticket_id}, creando nuevo")
+                # Si no existe, crear uno nuevo
+                item = {
+                    "PK": f"TICKET#{ticket_id}",
+                    "SK": f"RESULT#{timestamp}",
+                    "ticketId": ticket_id,
+                    "corrected_by": moderator_id,
+                    "corrected_at": timestamp,
+                }
+            else:
+                # Actualizar el registro existente
+                existing_item = items[0]
+                pk = existing_item["PK"]
+                sk = existing_item["SK"]
+
+                # Capturar estado anterior para audit log
+                previous_state = {}
+                new_state = {}
+
+                # Construir la expresión de actualización
+                update_expr_parts = []
+                expr_attr_values = {}
+
+                # Agregar campos según el tipo de corrección
+                if correction_type == "product_match":
+                    # Capturar estado anterior
+                    previous_state = {
+                        "product_matched_id": existing_item.get("product_matched_id"),
+                        "product_matched_name": existing_item.get("product_matched_name"),
+                        "match_method": existing_item.get("match_method"),
+                        "match_confidence": existing_item.get("match_confidence")
+                    }
+                    # Estado nuevo
+                    new_state = {
+                        "product_matched_id": correction_data.get("product_id"),
+                        "product_matched_name": correction_data.get("product_name"),
+                        "match_method": "manual_assignment",
+                        "match_confidence": correction_data.get("confidence", 100)
+                    }
+
+                    update_expr_parts.extend([
+                        "product_matched_id = :product_id",
+                        "product_matched_name = :product_name",
+                        "match_method = :method",
+                        "match_confidence = :confidence"
+                    ])
+                    expr_attr_values.update({
+                        ":product_id": correction_data.get("product_id"),
+                        ":product_name": correction_data.get("product_name"),
+                        ":method": "manual_assignment",
+                        ":confidence": Decimal(str(correction_data.get("confidence", 100)))
+                    })
+
+                elif correction_type == "ean_fix":
+                    # Capturar estado anterior
+                    previous_state = {
+                        "ean_normalized": existing_item.get("ean_normalized")
+                    }
+                    new_state = {
+                        "ean_normalized": correction_data.get("ean_corrected")
+                    }
+
+                    update_expr_parts.append("ean_normalized = :ean_corrected")
+                    expr_attr_values[":ean_corrected"] = correction_data.get("ean_corrected")
+
+                elif correction_type == "duplicate_validation":
+                    action = correction_data.get("action")
+
+                    # Capturar estado anterior
+                    previous_state = {
+                        "status": existing_item.get("status"),
+                        "duplicate_of": existing_item.get("duplicate_of"),
+                        "duplicate_validated": existing_item.get("duplicate_validated")
+                    }
+
+                    if action == "confirm":
+                        new_state = {"duplicate_validated": True}
+                        update_expr_parts.append("duplicate_validated = :validated")
+                        expr_attr_values[":validated"] = True
+                    else:  # reject
+                        new_state = {"status": "approved", "duplicate_of": None}
+                        update_expr_parts.extend([
+                            "status = :status",
+                            "duplicate_of = :dup_of"
+                        ])
+                        expr_attr_values.update({
+                            ":status": "approved",
+                            ":dup_of": None
+                        })
+
+                # Agregar campos comunes de corrección
+                update_expr_parts.extend([
+                    "corrected_by = :moderator",
+                    "corrected_at = :timestamp"
+                ])
+                expr_attr_values.update({
+                    ":moderator": moderator_id,
+                    ":timestamp": timestamp
+                })
+
+                # Ejecutar UPDATE
+                update_expression = "SET " + ", ".join(update_expr_parts)
+
+                self.results_table.update_item(
+                    Key={"PK": pk, "SK": sk},
+                    UpdateExpression=update_expression,
+                    ExpressionAttributeValues=expr_attr_values
+                )
+
+            # Guardar en audit log con estado anterior y nuevo
+            audit_details = {
+                **correction_data,
+                "previous_state": previous_state if previous_state else None,
+                "new_state": new_state if new_state else None
             }
-            # Convertir floats a Decimal para DynamoDB
-            item = dynamodb_cast(item)
 
-            self.results_table.put_item(Item=item)
-
-            # Guardar en audit log
             self.log_action(
                 moderator_id=moderator_id,
                 action=f"manual_correction_{correction_type}",
                 entity_type="ticket",
                 entity_id=ticket_id,
-                details=correction_data,
+                previous_status=str(previous_state) if previous_state else None,
+                new_status=str(new_state) if new_state else None,
+                details=audit_details,
             )
 
-            logger.info(f"✅ Corrección manual guardada: {ticket_id} por {moderator_id}")
+            logger.info(f"✅ Corrección manual actualizada: {ticket_id} por {moderator_id}")
 
         except Exception as e:
             logger.error(f"❌ Error guardando corrección manual: {e}")
             raise
+
+    def get_user_tickets(
+        self,
+        user_id: str,
+        limit: int = 100,
+        last_evaluated_key: Optional[Dict] = None
+    ) -> Dict[str, any]:
+        """
+        Obtiene todos los tickets de un usuario usando GSI3
+
+        Args:
+            user_id: ID del usuario
+            limit: Número máximo de resultados (default: 100)
+            last_evaluated_key: Clave para paginación
+
+        Returns:
+            Dict con:
+            - items: Lista de tickets del usuario
+            - last_evaluated_key: Clave para siguiente página (si hay más)
+            - count: Número de items retornados
+        """
+        try:
+            query_params = {
+                "IndexName": "GSI3",
+                "KeyConditionExpression": "GSI3PK = :user",
+                "ExpressionAttributeValues": {":user": f"USER#{user_id}"},
+                "Limit": limit,
+                "ScanIndexForward": False,  # Más recientes primero
+            }
+
+            if last_evaluated_key:
+                query_params["ExclusiveStartKey"] = last_evaluated_key
+
+            response = self.results_table.query(**query_params)
+
+            items = response.get("Items", [])
+
+            logger.info(f"📊 Obtenidos {len(items)} tickets para usuario {user_id}")
+
+            return {
+                "items": items,
+                "last_evaluated_key": response.get("LastEvaluatedKey"),
+                "count": len(items)
+            }
+
+        except Exception as e:
+            logger.error(f"❌ Error obteniendo tickets para usuario {user_id}: {e}")
+            return {"items": [], "last_evaluated_key": None, "count": 0}
+
+    def get_user_stats(self, user_id: str) -> Optional[Dict]:
+        """
+        Obtiene estadísticas agregadas de un usuario
+
+        Args:
+            user_id: ID del usuario
+
+        Returns:
+            Dict con estadísticas:
+            - total_tickets: Total de tickets del usuario
+            - approved: Tickets aprobados
+            - duplicated: Tickets duplicados
+            - no_match: Tickets sin match
+            - avg_confidence: Confianza promedio de matching
+        """
+        try:
+            # Obtener todos los tickets del usuario (en bloques si es necesario)
+            all_tickets = []
+            last_key = None
+
+            # Limitar a 1000 tickets para evitar timeouts
+            max_iterations = 10
+            iteration = 0
+
+            while iteration < max_iterations:
+                result = self.get_user_tickets(
+                    user_id=user_id,
+                    limit=100,
+                    last_evaluated_key=last_key
+                )
+
+                all_tickets.extend(result["items"])
+                last_key = result.get("last_evaluated_key")
+
+                if not last_key:
+                    break
+
+                iteration += 1
+
+            # Calcular estadísticas
+            total = len(all_tickets)
+
+            if total == 0:
+                return None
+
+            approved = sum(1 for t in all_tickets if t.get("status") == "aprobado")
+            duplicated = sum(1 for t in all_tickets if t.get("status") == "duplicado")
+            no_match = sum(1 for t in all_tickets
+                          if not t.get("product_matched_id") or t.get("product_matched_id") == "NOT_FOUND")
+
+            # Calcular confianza promedio (solo de los que tienen match)
+            confidences = [
+                float(t.get("match_confidence", 0))
+                for t in all_tickets
+                if t.get("match_confidence")
+            ]
+            avg_confidence = sum(confidences) / len(confidences) if confidences else 0
+
+            stats = {
+                "user_id": user_id,
+                "total_tickets": total,
+                "approved": approved,
+                "duplicated": duplicated,
+                "no_match": no_match,
+                "with_match": total - no_match,
+                "avg_confidence": round(avg_confidence, 2),
+                "duplicate_rate": round((duplicated / total) * 100, 2) if total > 0 else 0,
+                "match_rate": round(((total - no_match) / total) * 100, 2) if total > 0 else 0,
+            }
+
+            logger.info(f"📊 Estadísticas calculadas para usuario {user_id}: {stats}")
+            return stats
+
+        except Exception as e:
+            logger.error(f"❌ Error calculando estadísticas para usuario {user_id}: {e}")
+            return None
