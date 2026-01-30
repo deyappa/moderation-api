@@ -9,6 +9,7 @@ Sistema de moderación automatizada de tickets de cashback. Refactorización del
 - [Instalación Rápida](#instalación-rápida)
 - [Configuración](#configuración)
 - [Uso](#uso)
+- [API REST](#-api-rest)
 - [Arquitectura](#arquitectura)
 - [Desarrollo](#desarrollo)
 - [Gestión de Dependencias](#-gestión-de-dependencias)
@@ -26,6 +27,7 @@ Sistema de moderación automatizada de tickets de cashback. Refactorización del
 - ✅ **Generación de reportes** para banco y auditoría
 - ✅ **Trazabilidad completa** en DynamoDB
 - ✅ **CLI intuitivo** con Rich para output bonito
+- ✅ **API REST** con FastAPI para integración con otros sistemas
 - ✅ **Dashboard web Streamlit** para revisión manual de casos problemáticos
 - ✅ **100% Serverless** - DynamoDB + S3 (sin bases de datos locales)
 
@@ -136,6 +138,7 @@ S3_REPORTS_BUCKET=deyappa-moderation-reports
 
 # Environment
 ENVIRONMENT=development
+
 ```
 
 ### Verificar Configuración
@@ -221,6 +224,9 @@ poetry run streamlit run streamlit_app.py
 - 🏷️ Corrección de EANs inválidos
 - 👥 Validación de duplicados
 - 🔎 Búsqueda interactiva en catálogo con embeddings
+- 👤 Análisis por usuario (historial, estadísticas)
+- 🚨 Detección de fraude (usuarios sospechosos)
+- 📋 Aprobación de batch (paso final)
 
 **Output esperado:**
 
@@ -270,7 +276,26 @@ Promociones aplicadas:         342
    • S3: s3://deyappa-moderation-reports/reports/2026-01-18/
 ```
 
-#### 3. Comandos de Utilidad
+#### 3. Aprobar Batch (Paso Final)
+
+```bash
+# Preview de lo que se va a aprobar (sin ejecutar)
+poetry run python -m src.cli approve-batch 2026-01-18 --dryrun
+
+# Aprobar batch leyendo del Excel local
+poetry run python -m src.cli approve-batch 2026-01-18 --from-local
+
+# Aprobar batch leyendo de DynamoDB
+poetry run python -m src.cli approve-batch 2026-01-18 --from-dynamo
+
+# Aprobar sin confirmación (para scripts/cron)
+poetry run python -m src.cli approve-batch 2026-01-18 --yes
+
+# Especificar moderador
+poetry run python -m src.cli approve-batch 2026-01-18 -m "juan.perez"
+```
+
+#### 4. Comandos de Utilidad
 
 ```bash
 # Ver configuración del sistema
@@ -295,46 +320,303 @@ poetry run python -m src.cli process-day --help
 
 ---
 
+## 🌐 API REST
+
+La API REST permite integrar las funcionalidades de moderación con otros sistemas (backend TypeScript, apps móviles, etc.) sin necesidad de ejecutar el pipeline batch completo.
+
+### Iniciar la API
+
+```bash
+# Desarrollo (con hot-reload)
+poetry run uvicorn src.api.main:app --reload --port 8000
+
+# Producción
+poetry run uvicorn src.api.main:app --host 0.0.0.0 --port 8000 --workers 4
+```
+
+### Documentación Interactiva
+
+Una vez iniciada la API, accede a la documentación:
+
+| URL | Descripción |
+|-----|-------------|
+| http://localhost:8000/docs | Swagger UI (interactivo) |
+| http://localhost:8000/redoc | ReDoc (documentación) |
+| http://localhost:8000/openapi.json | OpenAPI spec |
+
+### Endpoints Disponibles
+
+| Método | Endpoint | Descripción |
+|--------|----------|-------------|
+| GET | `/api/v1/health` | Health check del servicio |
+| GET | `/api/v1/health/ready` | Readiness check (K8s/ECS) |
+| POST | `/api/v1/ean/validate` | Validar un código EAN |
+| POST | `/api/v1/ean/validate/batch` | Validar hasta 100 EANs |
+| POST | `/api/v1/product/match` | Match de un producto |
+| POST | `/api/v1/product/match/batch` | Match de hasta 50 productos |
+
+### Ejemplos de Uso
+
+#### Validar un EAN
+
+```bash
+curl -X POST http://localhost:8000/api/v1/ean/validate \
+  -H "Content-Type: application/json" \
+  -d '{"ean": "7790895008085"}'
+```
+
+**Response:**
+```json
+{
+  "ean_original": "7790895008085",
+  "ean_normalized": "7790895008085",
+  "is_valid": true,
+  "validation_type": "EAN-13",
+  "error_message": null
+}
+```
+
+#### Validar múltiples EANs
+
+```bash
+curl -X POST http://localhost:8000/api/v1/ean/validate/batch \
+  -H "Content-Type: application/json" \
+  -d '{"eans": ["7790895008085", "7791913005604", "invalid"]}'
+```
+
+**Response:**
+```json
+{
+  "results": [...],
+  "total": 3,
+  "valid_count": 2,
+  "invalid_count": 1
+}
+```
+
+#### Match de Producto
+
+```bash
+curl -X POST http://localhost:8000/api/v1/product/match \
+  -H "Content-Type: application/json" \
+  -d '{
+    "product_name": "coca cola 2.25l",
+    "brand": "coca cola",
+    "top_k": 3
+  }'
+```
+
+**Response:**
+```json
+{
+  "query": "coca cola 2.25l",
+  "matches": [
+    {
+      "product_name": "Gaseosa Coca Cola 1.5 Litros",
+      "confidence": 86.67,
+      "match_type": "fuzzy"
+    }
+  ],
+  "best_match": {
+    "product_name": "Gaseosa Coca Cola 1.5 Litros",
+    "confidence": 86.67
+  },
+  "has_match": true
+}
+```
+
+### Integración con TypeScript
+
+```typescript
+// Validar EAN antes de guardar
+const response = await fetch('http://api-moderation.deyappa.com/api/v1/ean/validate', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ ean: '7790895008085' }),
+});
+const result = await response.json();
+
+if (result.is_valid) {
+  item.ean = result.ean_normalized; // Usar EAN normalizado
+}
+
+// Match de producto como fallback de Vertex AI
+const matchResponse = await fetch('http://api-moderation.deyappa.com/api/v1/product/match', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    product_name: item.name,
+    brand: item.brand,
+    ean: item.ean,
+  }),
+});
+const matchResult = await matchResponse.json();
+
+if (matchResult.has_match && matchResult.best_match.confidence >= 70) {
+  item.matched_product = matchResult.best_match.product_name;
+}
+```
+
+### Casos de Uso Recomendados
+
+| Endpoint | Caso de Uso | Latencia |
+|----------|-------------|----------|
+| `/ean/validate` | Validar EAN antes de guardar | < 10ms |
+| `/ean/validate/batch` | Importación masiva | < 100ms |
+| `/product/match` | Fallback de Vertex AI | 50-100ms |
+| `/product/match/batch` | Pre-validación de tickets | < 500ms |
+
+### API vs Pipeline Batch
+
+| Aspecto | API REST | Pipeline CLI |
+|---------|----------|--------------|
+| Latencia | < 100ms | 1-5 minutos |
+| Matching | Fuzzy (básico) | Embeddings + FAISS |
+| Escala | 1-50 items/request | Miles de items |
+| Uso | Real-time, integración | Procesamiento diario |
+
+> **Nota:** La API usa matching básico (fuzzy) para baja latencia. Para matching avanzado con embeddings, usar el pipeline batch.
+
+---
+
+## 👷 Flujo Completo de Moderación
+
+Este es el flujo que deben seguir los moderadores para procesar tickets de un día:
+
+### Paso 1: Procesar Tickets (Dry-Run)
+
+```bash
+# Ejecutar el pipeline sin escribir en DynamoDB
+poetry run python -m src.cli process-day 2026-01-18 --dryrun
+```
+
+Esto genera los archivos Excel en `output/2026_01_18/`:
+- `export_final_2026_01_18.xlsx` - Todos los tickets
+- `export_status_2026_01_18.xlsx` - Resumen de estados
+- `bill_duplicated_2026_01_18.xlsx` - Duplicados detectados
+
+### Paso 2: Revisar en Streamlit
+
+```bash
+# Iniciar el dashboard
+poetry run streamlit run streamlit_app.py
+```
+
+En el dashboard, seleccionar **Modo Local** y revisar:
+
+1. **📊 Dashboard** - Ver resumen general
+2. **❌ Sin Match** - Asignar productos manualmente a tickets sin match
+3. **👥 Duplicados** - Confirmar o rechazar duplicados detectados
+4. **🏷️ EANs Inválidos** - Corregir EANs erróneos
+5. **👤 Análisis Usuario** - Revisar historial de usuarios sospechosos
+6. **🚨 Detección Fraude** - Identificar patrones de fraude
+
+> ⚠️ **Importante**: Las correcciones se guardan en los archivos Excel.
+
+### Paso 3: Aprobar Batch
+
+Cuando la revisión esté completa, aprobar los tickets para que los usuarios reciban cashback.
+
+**Opción A: Desde Streamlit (Recomendado)**
+
+1. Ir a la página **📋 Aprobar Batch**
+2. Revisar el preview de tickets
+3. Confirmar el checkbox de revisión
+4. Hacer clic en **🚀 Aprobar Batch**
+
+**Opción B: Desde CLI**
+
+```bash
+# Preview primero
+poetry run python -m src.cli approve-batch 2026-01-18 --dryrun
+
+# Si todo está bien, aprobar
+poetry run python -m src.cli approve-batch 2026-01-18 --from-local
+```
+
+### Diagrama del Flujo
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│  1. process-day --dryrun                                        │
+│     └── Genera Excel en output/                                 │
+└─────────────────────────────────────────────────────────────────┘
+                              ▼
+┌─────────────────────────────────────────────────────────────────┐
+│  2. streamlit run streamlit_app.py (Modo Local)                 │
+│     ├── Revisar tickets sin match                               │
+│     ├── Validar duplicados                                      │
+│     ├── Corregir EANs                                           │
+│     └── Guardar correcciones en Excel                           │
+└─────────────────────────────────────────────────────────────────┘
+                              ▼
+┌─────────────────────────────────────────────────────────────────┐
+│  3. Aprobar Batch (Streamlit o CLI)                             │
+│     ├── Lee export_final.xlsx con correcciones                  │
+│     ├── Actualiza bills-table con status                        │
+│     └── Usuarios reciben cashback ✅                             │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### Flujo Alternativo: Modo Remoto (Producción)
+
+Para procesar directamente en DynamoDB sin dry-run:
+
+```bash
+# Paso 1: Procesar y guardar en DynamoDB
+poetry run python -m src.cli process-day 2026-01-18
+
+# Paso 2: Revisar en Streamlit (Modo Remoto)
+poetry run streamlit run streamlit_app.py
+# Seleccionar "Modo Remoto" en el sidebar
+
+# Paso 3: Aprobar desde DynamoDB
+poetry run python -m src.cli approve-batch 2026-01-18 --from-dynamo
+```
+
+---
+
 ## 🏗️ Arquitectura
 
 ### Arquitectura 100% Serverless
 
 ```
-┌─────────────────────────────────────────────────┐
-│ MODERADORES (Local)                             │
-│                                                 │
-│   python -m src.cli process-day                 │
-│   ↓                                             │
-│   Pipeline procesa tickets                      │
-└─────────────────────────────────────────────────┘
-                       ↓
-┌─────────────────────────────────────────────────┐
-│ AWS - DynamoDB (Lectura)                        │
-│                                                 │
-│   • bills (tickets)                             │
-│   • prod_prod (items)                           │
-│   • promotions                                  │
-│   • brands                                      │
-└─────────────────────────────────────────────────┘
-                       ↓
-┌─────────────────────────────────────────────────┐
-│ AWS - S3                                        │
-│                                                 │
-│   • deyappa-moderation-assets/                  │
-│     - PKL files (catálogo, embeddings, models)  │
-│     - Excel Buenos Días                         │
-│                                                 │
-│   • deyappa-moderation-reports/                 │
-│     - Reportes Excel generados                  │
-└─────────────────────────────────────────────────┘
-                       ↓
-┌─────────────────────────────────────────────────┐
-│ AWS - DynamoDB (Escritura)                      │
-│                                                 │
-│   • moderation-results                          │
-│   • moderation-audit-log                        │
-│   • moderation-batch-runs                       │
-└─────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────┐
+│ CLIENTES                                                         │
+│                                                                   │
+│  ┌─────────────────┐  ┌─────────────────┐  ┌─────────────────┐  │
+│  │ CLI (Batch)     │  │ API REST        │  │ Streamlit       │  │
+│  │ process-day     │  │ /api/v1/ean/*   │  │ Dashboard       │  │
+│  │ approve-batch   │  │ /api/v1/product │  │ Revisión manual │  │
+│  └────────┬────────┘  └────────┬────────┘  └────────┬────────┘  │
+└───────────┼────────────────────┼────────────────────┼───────────┘
+            │                    │                    │
+            └────────────────────┼────────────────────┘
+                                 ↓
+┌─────────────────────────────────────────────────────────────────┐
+│ SERVICIOS (src/services/)                                        │
+│                                                                   │
+│   • EANNormalizationService      • ProductMatchingService        │
+│   • DuplicateDetectionService    • PromotionService              │
+│   • EmbeddingService             • ReportGeneratorService        │
+└─────────────────────────────────────────────────────────────────┘
+                                 ↓
+┌─────────────────────────────────────────────────────────────────┐
+│ AWS - DynamoDB                                                   │
+│                                                                   │
+│   Lectura:                      Escritura:                       │
+│   • bills (tickets)             • moderation-results             │
+│   • prod_prod (items)           • moderation-audit-log           │
+│   • promotions                  • moderation-batch-runs          │
+│   • brands                                                       │
+└─────────────────────────────────────────────────────────────────┘
+                                 ↓
+┌─────────────────────────────────────────────────────────────────┐
+│ AWS - S3                                                         │
+│                                                                   │
+│   • deyappa-moderation-assets/  (catálogo, embeddings, models)  │
+│   • deyappa-moderation-reports/ (Excel generados)               │
+└─────────────────────────────────────────────────────────────────┘
 ```
 
 **Ventajas:**
@@ -349,6 +631,19 @@ poetry run python -m src.cli process-day --help
 ```
 moderation-api/
 ├── src/
+│   ├── api/              # API REST (FastAPI)
+│   │   ├── __init__.py
+│   │   ├── main.py             # FastAPI app, middleware, lifecycle
+│   │   ├── dependencies.py     # Dependency injection
+│   │   ├── routers/            # Endpoints por dominio
+│   │   │   ├── ean.py          # /api/v1/ean/*
+│   │   │   ├── product.py      # /api/v1/product/*
+│   │   │   └── health.py       # /api/v1/health
+│   │   └── schemas/            # Pydantic request/response
+│   │       ├── ean.py
+│   │       ├── product.py
+│   │       └── common.py
+│   │
 │   ├── config/           # Configuración
 │   │   ├── __init__.py
 │   │   ├── settings.py   # Pydantic Settings (DynamoDB + S3)

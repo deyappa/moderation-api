@@ -210,3 +210,43 @@ class EANNormalizationService:
         logger.info(f"✅ Procesados {len(df_ean)} EANs ({df_ean['ean_valido'].sum()} válidos)")
 
         return df_ean
+
+    def normalize_eans_in_items_df(self, items_df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Normaliza los EANs que ya vienen en items_df (desde DynamoDB).
+
+        Esta función se usa cuando los items ya tienen el campo 'ean' directamente,
+        evitando el merge con eans_df que causaba producto cartesiano.
+
+        Args:
+            items_df: DataFrame con items que ya tienen columna 'ean'
+
+        Returns:
+            DataFrame con columnas 'ean_normalized' y 'ean_valido' agregadas
+        """
+        if "ean" not in items_df.columns:
+            logger.warning("⚠️ items_df no tiene columna 'ean', no se puede normalizar")
+            items_df["ean_normalized"] = None
+            items_df["ean_valido"] = False
+            return items_df
+
+        logger.info(f"🏷️ Normalizando {len(items_df)} EANs in-place...")
+
+        # Normalizar cada EAN
+        items_df = items_df.copy()
+        items_df["ean_original"] = items_df["ean"].astype(str)
+        items_df["ean_normalized"] = items_df["ean"].apply(
+            lambda x: self.normalize_ean(str(x)) if pd.notna(x) and str(x).strip() else None
+        )
+        items_df["ean_valido"] = items_df["ean_normalized"].notna()
+
+        # Usar cantidad del item si existe, sino 1
+        if "quantitySold" in items_df.columns:
+            items_df["cantidad"] = items_df["quantitySold"].fillna(1).astype(float)
+        elif "cantidad" not in items_df.columns:
+            items_df["cantidad"] = 1.0
+
+        valid_count = items_df["ean_valido"].sum()
+        logger.info(f"✅ Normalizados {len(items_df)} EANs ({valid_count} válidos)")
+
+        return items_df

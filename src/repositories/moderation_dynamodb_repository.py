@@ -785,3 +785,167 @@ class ModerationDynamoDBRepository:
         except Exception as e:
             logger.error(f"❌ Error calculando estadísticas para usuario {user_id}: {e}")
             return None
+
+    def approve_tickets_batch(
+        self,
+        tickets: List[Dict],
+        moderator_id: str = "moderator"
+    ) -> Dict[str, int]:
+        """
+        Aprueba tickets en batch actualizando la tabla bills-table.
+
+        Esta es la acción final que permite a los usuarios recibir cashback.
+
+        Args:
+            tickets: Lista de dicts con estructura:
+                - ticket_id: ID del ticket (UUID)
+                - status: 'approved' o 'duplicated'
+                - duplicate_of: (opcional) ID del ticket original si es duplicado
+            moderator_id: ID del moderador que aprueba
+
+        Returns:
+            Dict con estadísticas: {approved, duplicated, errors}
+        """
+        timestamp = datetime.now().isoformat()
+
+        # Acceder a bills-table a través de DynamoDB
+        bills_table = self.dynamodb.Table(settings.dynamodb_bills_table)
+
+        stats = {
+            "approved": 0,
+            "duplicated": 0,
+            "errors": 0,
+            "total": len(tickets)
+        }
+
+        logger.info(f"📝 Aprobando {len(tickets)} tickets en bills-table...")
+
+        for ticket in tickets:
+            ticket_id = ticket.get("ticket_id")
+            status = ticket.get("status", "approved")
+            duplicate_of = ticket.get("duplicate_of")
+
+            try:
+                # Construir expresión de actualización
+                # La tabla bills-table usa 'id' como clave primaria
+                update_expr = "SET #status = :status, moderatedAt = :mod_at, moderatedBy = :mod_by"
+                expr_names = {"#status": "status"}
+                expr_values = {
+                    ":status": status,
+                    ":mod_at": timestamp,
+                    ":mod_by": moderator_id
+                }
+
+                if status == "duplicated" and duplicate_of:
+                    update_expr += ", duplicateOf = :dup_of"
+                    expr_values[":dup_of"] = duplicate_of
+
+                bills_table.update_item(
+                    Key={"id": ticket_id},
+                    UpdateExpression=update_expr,
+                    ExpressionAttributeNames=expr_names,
+                    ExpressionAttributeValues=expr_values
+                )
+
+                if status == "approved":
+                    stats["approved"] += 1
+                else:
+                    stats["duplicated"] += 1
+
+                # Log audit
+                self.log_action(
+                    moderator_id=moderator_id,
+                    action="approve_batch",
+                    entity_type="ticket",
+                    entity_id=ticket_id,
+                    new_status=status,
+                    details={
+                        "duplicate_of": duplicate_of,
+                        "batch_approval": True
+                    }
+                )
+
+            except Exception as e:
+                logger.error(f"❌ Error aprobando ticket {ticket_id}: {e}")
+                stats["errors"] += 1
+
+        logger.info(
+            f"✅ Batch approval completado: "
+            f"{stats['approved']} aprobados, "
+            f"{stats['duplicated']} duplicados, "
+            f"{stats['errors']} errores"
+        )
+
+        return stats
+
+    def get_tickets_pending_approval(self, date: str) -> List[Dict]:
+        """
+        Obtiene tickets pendientes de aprobación para una fecha.
+
+        Lee de moderation-results los tickets procesados que aún no han sido
+        aprobados en bills-table.
+
+        Args:
+            date: Fecha en formato YYYY-MM-DD
+
+        Returns:
+            Lista de tickets con su información de moderación
+        """
+        try:
+            # Obtener todos los resultados de moderación para la fecha
+            response = self.results_table.query(
+                IndexName="GSI2",
+                KeyConditionExpression="GSI2PK = :date AND begins_with(GSI2SK, :prefix)",
+                ExpressionAttributeValues={
+                    ":date": f"DATE#{date}",
+                    ":prefix": "RESULT#"
+                }
+            )
+
+            items = response.get("Items", [])
+
+            # Paginar si hay más resultados
+            while "LastEvaluatedKey" in response:
+                response = self.results_table.query(
+                    IndexName="GSI2",
+                    KeyConditionExpression="GSI2PK = :date AND begins_with(GSI2SK, :prefix)",
+                    ExpressionAttributeValues={
+                        ":date": f"DATE#{date}",
+                        ":prefix": "RESULT#"
+                    },
+                    ExclusiveStartKey=response["LastEvaluatedKey"]
+                )
+                items.extend(response.get("Items", []))
+
+            # Transformar a formato legible
+            tickets = []
+            for item in items:
+                status = item.get("status", "unknown")
+
+                # Determinar el estado final para aprobación
+                if status == "duplicado":
+                    final_status = "duplicated"
+                elif status in ["aprobado", "approved"]:
+                    final_status = "approved"
+                else:
+                    final_status = "approved"  # Por defecto aprobar
+
+                tickets.append({
+                    "ticket_id": item.get("ticketId"),
+                    "user_id": item.get("userId"),
+                    "date": item.get("date"),
+                    "moderation_status": status,
+                    "final_status": final_status,
+                    "duplicate_of": item.get("duplicate_of"),
+                    "similarity_score": float(item.get("similarity_score", 0)),
+                    "match_confidence": float(item.get("match_confidence", 0)),
+                    "corrected_by": item.get("corrected_by"),
+                    "processed_at": item.get("processed_at")
+                })
+
+            logger.info(f"📊 Encontrados {len(tickets)} tickets para aprobar en {date}")
+            return tickets
+
+        except Exception as e:
+            logger.error(f"❌ Error obteniendo tickets pendientes: {e}")
+            return []

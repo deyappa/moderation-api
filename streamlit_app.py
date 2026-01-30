@@ -439,6 +439,14 @@ def get_batch_stats(date: str) -> Optional[Dict]:
         return None
 
 
+def _resolve_catalog_column(catalog_df: pd.DataFrame, possible_names: List[str]) -> Optional[str]:
+    """Resuelve qué columna usar de una lista de posibles nombres."""
+    for col in possible_names:
+        if col in catalog_df.columns:
+            return col
+    return None
+
+
 def search_in_catalog(query: str, top_k: int = 5) -> Optional[List[Dict]]:
     """Busca productos en el catálogo usando embeddings"""
     try:
@@ -468,18 +476,33 @@ def search_in_catalog(query: str, top_k: int = 5) -> Optional[List[Dict]]:
             top_k
         )
 
+        # Resolver columnas del catálogo dinámicamente
+        catalog_df = st.session_state.matching_service._catalog_df
+        name_col = _resolve_catalog_column(catalog_df, [
+            "product_name", "productName", "Nombre", "nombre", "name", "description", "descripcion", "itemName", "title"
+        ])
+        brand_col = _resolve_catalog_column(catalog_df, [
+            "brand", "marca", "Marca", "brand_name", "brandName"
+        ])
+        ean_col = _resolve_catalog_column(catalog_df, [
+            "ean", "ean_normalized", "EAN", "barcode", "gtin", "codigo_barras"
+        ])
+        id_col = _resolve_catalog_column(catalog_df, [
+            "product_id", "productId", "id", "ID", "codigo"
+        ])
+
         # Obtener resultados
         results = []
         for i in range(len(indices[0])):
             idx = indices[0][i]
             score = distances[0][i]
-            product = st.session_state.matching_service._catalog_df.iloc[idx]
+            product = catalog_df.iloc[idx]
 
             results.append({
-                'product_id': product.get('product_id', product.get('productId', 'N/A')),
-                'product_name': product.get('product_name', product.get('nombre', 'N/A')),
-                'brand': product.get('brand', product.get('marca', 'N/A')),
-                'ean': product.get('ean', 'N/A'),
+                'product_name': str(product[name_col]) if name_col else 'N/A',
+                'brand': str(product[brand_col]) if brand_col else 'N/A',
+                'ean': str(product[ean_col]) if ean_col else 'N/A',
+                'product_id': str(product[id_col]) if id_col else 'N/A',
                 'confidence': int(score * 100),
                 'score': float(score)
             })
@@ -549,7 +572,8 @@ page = st.sidebar.radio(
         "👥 Duplicados",
         "🔎 Búsqueda en Catálogo",
         "👤 Análisis Usuario",
-        "🚨 Detección Fraude"
+        "🚨 Detección Fraude",
+        "📋 Aprobar Batch"
     ]
 )
 
@@ -983,19 +1007,7 @@ elif page == "🔎 Búsqueda en Catálogo":
                         'Producto', 'Marca', 'EAN', 'Product ID', 'Confianza (%)', 'Score'
                     ]
 
-                    # Colorear por confianza
-                    def highlight_confidence(row):
-                        if row['Confianza (%)'] >= 80:
-                            return ['background-color: #d4edda'] * len(row)
-                        elif row['Confianza (%)'] >= 60:
-                            return ['background-color: #fff3cd'] * len(row)
-                        else:
-                            return ['background-color: #f8d7da'] * len(row)
-
-                    st.dataframe(
-                        df_results.style.apply(highlight_confidence, axis=1),
-                        use_container_width=True
-                    )
+                    st.dataframe(df_results, use_container_width=True)
 
                     # Detalles expandibles
                     st.markdown("---")
@@ -1282,11 +1294,11 @@ elif page == "🚨 Detección Fraude":
                         def highlight_fraud(row):
                             score = row['Fraud Score']
                             if score >= 60:
-                                return ['background-color: #f8d7da'] * len(row)
+                                return ['background-color: rgba(220, 53, 69, 0.3)'] * len(row)
                             elif score >= 40:
-                                return ['background-color: #fff3cd'] * len(row)
+                                return ['background-color: rgba(255, 193, 7, 0.3)'] * len(row)
                             else:
-                                return ['background-color: #d1ecf1'] * len(row)
+                                return [''] * len(row)
 
                         st.dataframe(
                             df_suspicious.style.apply(highlight_fraud, axis=1),
@@ -1332,8 +1344,250 @@ elif page == "🚨 Detección Fraude":
 
 
 # =======================
+# PÁGINA: APROBAR BATCH
+# =======================
+elif page == "📋 Aprobar Batch":
+    st.title(f"📋 Aprobar Batch - {date_str}")
+
+    st.markdown("""
+    **Paso final del flujo de moderación**: Aprobar los tickets revisados para que los usuarios reciban cashback.
+
+    Esta acción actualiza la tabla `bills-table` en DynamoDB.
+    """)
+
+    # Verificar modo
+    if st.session_state.local_mode:
+        st.warning("⚠️ **Modo Local**: Los datos se leerán del Excel pero la aprobación se hará en DynamoDB real.")
+        st.info("💡 Asegúrate de que las correcciones manuales estén guardadas en el Excel antes de aprobar.")
+    else:
+        st.info("☁️ **Modo Remoto**: Los datos se leerán de DynamoDB moderation-results.")
+
+    st.markdown("---")
+
+    # Cargar datos para preview
+    if st.session_state.local_mode:
+        # Modo local: leer del Excel
+        data = load_local_data(date_str)
+
+        if data["export_final"].empty:
+            st.warning(f"⚠️ No se encontraron datos en output/{date_str.replace('-', '_')}/")
+            st.info("Ejecuta primero `python -m src.cli process-day --dryrun` para generar los datos.")
+        else:
+            df = data["export_final"]
+
+            # Mostrar resumen
+            st.subheader("📊 Resumen de Tickets")
+
+            col1, col2, col3, col4 = st.columns(4)
+
+            # Contar estados
+            total = len(df)
+            status_col = "export_final" if "export_final" in df.columns else "estado"
+            if status_col in df.columns:
+                approved = len(df[df[status_col].isin(["aprobado", "approved", "APROBADO"])])
+                duplicated = len(df[df[status_col].isin(["duplicado", "duplicated", "DUPLICADO"])])
+            else:
+                approved = total
+                duplicated = 0
+
+            with col1:
+                st.metric("Total Tickets", total)
+            with col2:
+                st.metric("Aprobados", approved, delta=None)
+            with col3:
+                st.metric("Duplicados", duplicated, delta=None)
+            with col4:
+                st.metric("Otros", total - approved - duplicated)
+
+            st.markdown("---")
+
+            # Preview de los tickets
+            st.subheader("👁️ Preview de Tickets a Aprobar")
+
+            # Preparar datos para mostrar
+            preview_cols = ["ticketId", "userId", "estado", "duplicadoDe", "similitud"]
+            available_cols = [c for c in preview_cols if c in df.columns]
+
+            if "id" in df.columns and "ticketId" not in df.columns:
+                df = df.rename(columns={"id": "ticketId"})
+                available_cols = ["ticketId"] + [c for c in preview_cols[1:] if c in df.columns]
+
+            if available_cols:
+                st.dataframe(
+                    df[available_cols].head(100),
+                    use_container_width=True,
+                    height=400
+                )
+
+                if len(df) > 100:
+                    st.caption(f"Mostrando 100 de {len(df)} tickets")
+
+            st.markdown("---")
+
+            # Botón de aprobación
+            st.subheader("✅ Confirmar Aprobación")
+
+            st.warning("""
+            ⚠️ **ATENCIÓN**: Esta acción es irreversible y actualizará la tabla `bills-table` en DynamoDB.
+            Los usuarios recibirán cashback por los tickets aprobados.
+            """)
+
+            moderator_id = st.text_input("ID del Moderador", value="moderator", key="batch_moderator_id")
+
+            col1, col2 = st.columns(2)
+
+            with col1:
+                confirm_checkbox = st.checkbox("Confirmo que he revisado los tickets y quiero aprobar este batch")
+
+            with col2:
+                if st.button("🚀 Aprobar Batch", disabled=not confirm_checkbox, type="primary"):
+                    try:
+                        with st.spinner("Aprobando tickets en DynamoDB..."):
+                            # Preparar lista de tickets
+                            tickets_to_approve = []
+
+                            for _, row in df.iterrows():
+                                ticket_id = row.get("ticketId", row.get("id"))
+                                status = row.get("estado", "aprobado")
+
+                                # Mapear estado
+                                if status in ["duplicado", "DUPLICADO", "duplicated"]:
+                                    final_status = "duplicated"
+                                    duplicate_of = row.get("duplicadoDe")
+                                else:
+                                    final_status = "approved"
+                                    duplicate_of = None
+
+                                tickets_to_approve.append({
+                                    "ticket_id": str(ticket_id),
+                                    "status": final_status,
+                                    "duplicate_of": str(duplicate_of) if duplicate_of and duplicate_of != "-" else None
+                                })
+
+                            # Ejecutar aprobación
+                            if st.session_state.mod_repo is None:
+                                # Crear conexión a DynamoDB
+                                mod_repo = ModerationDynamoDBRepository()
+                            else:
+                                mod_repo = st.session_state.mod_repo
+
+                            results = mod_repo.approve_tickets_batch(
+                                tickets=tickets_to_approve,
+                                moderator_id=moderator_id
+                            )
+
+                            # Mostrar resultados
+                            st.success(f"""
+                            ✅ **Batch aprobado exitosamente**
+
+                            - Tickets aprobados: {results['approved']}
+                            - Tickets duplicados: {results['duplicated']}
+                            - Errores: {results['errors']}
+                            """)
+
+                            if results['errors'] > 0:
+                                st.warning(f"⚠️ Hubo {results['errors']} errores. Revisa los logs para más detalles.")
+
+                    except Exception as e:
+                        st.error(f"❌ Error al aprobar batch: {e}")
+                        logger.error(f"Error en approve batch: {e}")
+
+    else:
+        # Modo remoto: leer de DynamoDB moderation-results
+        if st.session_state.mod_repo:
+            try:
+                tickets = st.session_state.mod_repo.get_tickets_pending_approval(date_str)
+
+                if not tickets:
+                    st.warning(f"⚠️ No se encontraron tickets para aprobar en {date_str}")
+                    st.info("Ejecuta primero `python -m src.cli process-day` para procesar los tickets.")
+                else:
+                    # Mostrar resumen
+                    st.subheader("📊 Resumen de Tickets")
+
+                    col1, col2, col3 = st.columns(3)
+
+                    total = len(tickets)
+                    approved = sum(1 for t in tickets if t['final_status'] == 'approved')
+                    duplicated = sum(1 for t in tickets if t['final_status'] == 'duplicated')
+
+                    with col1:
+                        st.metric("Total Tickets", total)
+                    with col2:
+                        st.metric("A Aprobar", approved)
+                    with col3:
+                        st.metric("Duplicados", duplicated)
+
+                    st.markdown("---")
+
+                    # Preview
+                    st.subheader("👁️ Preview de Tickets")
+
+                    df_preview = pd.DataFrame(tickets)
+                    st.dataframe(
+                        df_preview[["ticket_id", "user_id", "moderation_status", "final_status", "duplicate_of"]].head(100),
+                        use_container_width=True,
+                        height=400
+                    )
+
+                    if len(tickets) > 100:
+                        st.caption(f"Mostrando 100 de {len(tickets)} tickets")
+
+                    st.markdown("---")
+
+                    # Botón de aprobación
+                    st.subheader("✅ Confirmar Aprobación")
+
+                    st.warning("""
+                    ⚠️ **ATENCIÓN**: Esta acción es irreversible y actualizará la tabla `bills-table` en DynamoDB.
+                    """)
+
+                    moderator_id = st.text_input("ID del Moderador", value="moderator", key="batch_mod_remote")
+
+                    col1, col2 = st.columns(2)
+
+                    with col1:
+                        confirm_checkbox = st.checkbox("Confirmo que he revisado los tickets", key="confirm_remote")
+
+                    with col2:
+                        if st.button("🚀 Aprobar Batch", disabled=not confirm_checkbox, type="primary", key="btn_approve_remote"):
+                            try:
+                                with st.spinner("Aprobando tickets..."):
+                                    # Preparar lista
+                                    tickets_to_approve = [
+                                        {
+                                            "ticket_id": t["ticket_id"],
+                                            "status": t["final_status"],
+                                            "duplicate_of": t.get("duplicate_of")
+                                        }
+                                        for t in tickets
+                                    ]
+
+                                    results = st.session_state.mod_repo.approve_tickets_batch(
+                                        tickets=tickets_to_approve,
+                                        moderator_id=moderator_id
+                                    )
+
+                                    st.success(f"""
+                                    ✅ **Batch aprobado exitosamente**
+
+                                    - Aprobados: {results['approved']}
+                                    - Duplicados: {results['duplicated']}
+                                    - Errores: {results['errors']}
+                                    """)
+
+                            except Exception as e:
+                                st.error(f"❌ Error: {e}")
+
+            except Exception as e:
+                st.error(f"❌ Error obteniendo tickets: {e}")
+        else:
+            st.error("❌ No hay conexión a DynamoDB. Verifica tu configuración.")
+
+
+# =======================
 # FOOTER
 # =======================
 st.markdown("---")
 mode_indicator = "📁 Local" if st.session_state.local_mode else "☁️ DynamoDB"
-st.caption(f"Deyappa Moderation Dashboard v0.7.0 | {mode_indicator} | Environment: {settings.environment}")
+st.caption(f"Deyappa Moderation Dashboard v0.8.0 | {mode_indicator} | Environment: {settings.environment}")

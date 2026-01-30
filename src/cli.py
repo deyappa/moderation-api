@@ -436,5 +436,193 @@ def test_matching(
         raise typer.Exit(code=1)
 
 
+@app.command()
+def approve_batch(
+    date: Optional[str] = typer.Argument(
+        None, help="Fecha a aprobar (YYYY-MM-DD). Por defecto usa el día anterior"
+    ),
+    from_local: bool = typer.Option(
+        True, "--from-local/--from-dynamo",
+        help="Leer datos del Excel local (--from-local) o de DynamoDB (--from-dynamo)"
+    ),
+    moderator_id: str = typer.Option(
+        "cli-moderator", "--moderator", "-m",
+        help="ID del moderador que aprueba"
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dryrun",
+        help="Solo mostrar preview sin ejecutar la aprobación"
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", "-y",
+        help="Aprobar sin confirmación (para scripts)"
+    ),
+):
+    """
+    Aprueba un batch de tickets procesados.
+
+    Este es el paso final del flujo de moderación que actualiza
+    la tabla bills-table para que los usuarios reciban cashback.
+
+    Flujo típico:
+    1. process-day --dryrun 2026-01-15
+    2. streamlit run streamlit_app.py (revisión manual)
+    3. approve-batch 2026-01-15 --from-local
+    """
+    from pathlib import Path
+    import pandas as pd
+
+    # Determinar fecha
+    if date is None:
+        process_date = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+    else:
+        process_date = date
+
+    console.print(f"\n[bold blue]📋 Aprobación de Batch para {process_date}[/bold blue]\n")
+
+    if dry_run:
+        console.print("[bold yellow]🔒 MODO DRY-RUN: Solo preview, sin escritura[/bold yellow]\n")
+
+    try:
+        from src.repositories.moderation_dynamodb_repository import ModerationDynamoDBRepository
+
+        tickets_to_approve = []
+
+        if from_local:
+            # Leer del Excel local
+            output_dir = Path("output") / process_date.replace("-", "_")
+            export_file = output_dir / f"export_final_{process_date.replace('-', '_')}.xlsx"
+
+            if not export_file.exists():
+                console.print(f"[bold red]❌ No se encontró archivo: {export_file}[/bold red]")
+                console.print("\n[dim]Ejecuta primero:[/dim]")
+                console.print(f"   python -m src.cli process-day --dryrun {process_date}\n")
+                raise typer.Exit(code=1)
+
+            console.print(f"[cyan]📁 Leyendo datos de:[/cyan] {export_file}\n")
+
+            df = pd.read_excel(export_file)
+
+            # Preparar tickets
+            for _, row in df.iterrows():
+                ticket_id = row.get("ticketId", row.get("id"))
+                status = row.get("estado", "aprobado")
+
+                if status in ["duplicado", "DUPLICADO", "duplicated"]:
+                    final_status = "duplicated"
+                    duplicate_of = row.get("duplicadoDe")
+                else:
+                    final_status = "approved"
+                    duplicate_of = None
+
+                tickets_to_approve.append({
+                    "ticket_id": str(ticket_id),
+                    "status": final_status,
+                    "duplicate_of": str(duplicate_of) if duplicate_of and str(duplicate_of) != "-" else None
+                })
+
+        else:
+            # Leer de DynamoDB
+            console.print("[cyan]☁️  Leyendo datos de DynamoDB moderation-results...[/cyan]\n")
+
+            mod_repo = ModerationDynamoDBRepository()
+            tickets = mod_repo.get_tickets_pending_approval(process_date)
+
+            if not tickets:
+                console.print(f"[yellow]⚠️  No se encontraron tickets para {process_date}[/yellow]\n")
+                raise typer.Exit(code=0)
+
+            tickets_to_approve = [
+                {
+                    "ticket_id": t["ticket_id"],
+                    "status": t["final_status"],
+                    "duplicate_of": t.get("duplicate_of")
+                }
+                for t in tickets
+            ]
+
+        # Mostrar resumen
+        total = len(tickets_to_approve)
+        approved_count = sum(1 for t in tickets_to_approve if t["status"] == "approved")
+        duplicated_count = sum(1 for t in tickets_to_approve if t["status"] == "duplicated")
+
+        table = Table(title=f"📊 Resumen - {process_date}", show_header=True)
+        table.add_column("Métrica", style="cyan")
+        table.add_column("Valor", style="green")
+
+        table.add_row("Total Tickets", str(total))
+        table.add_row("A Aprobar", str(approved_count))
+        table.add_row("Duplicados", str(duplicated_count))
+
+        console.print(table)
+        console.print()
+
+        if dry_run:
+            console.print("[bold yellow]📋 DRY-RUN: Mostrando primeros 10 tickets:[/bold yellow]\n")
+
+            preview_table = Table(show_header=True)
+            preview_table.add_column("Ticket ID", style="cyan")
+            preview_table.add_column("Status", style="green")
+            preview_table.add_column("Duplicado De")
+
+            for t in tickets_to_approve[:10]:
+                preview_table.add_row(
+                    t["ticket_id"][:20] + "..." if len(t["ticket_id"]) > 20 else t["ticket_id"],
+                    t["status"],
+                    t.get("duplicate_of", "-") or "-"
+                )
+
+            console.print(preview_table)
+
+            if total > 10:
+                console.print(f"\n[dim]... y {total - 10} tickets más[/dim]")
+
+            console.print("\n[yellow]⚠️  DRY-RUN completado. Ejecuta sin --dryrun para aprobar.[/yellow]\n")
+            raise typer.Exit(code=0)
+
+        # Confirmación
+        if not yes:
+            console.print("[bold red]⚠️  ATENCIÓN: Esta acción actualizará bills-table en DynamoDB.[/bold red]")
+            console.print("[bold red]   Los usuarios recibirán cashback por los tickets aprobados.[/bold red]\n")
+
+            confirm = typer.confirm(f"¿Confirmar aprobación de {total} tickets?")
+            if not confirm:
+                console.print("\n[yellow]❌ Operación cancelada[/yellow]\n")
+                raise typer.Exit(code=0)
+
+        # Ejecutar aprobación
+        console.print("\n[bold blue]🚀 Ejecutando aprobación...[/bold blue]\n")
+
+        mod_repo = ModerationDynamoDBRepository()
+        results = mod_repo.approve_tickets_batch(
+            tickets=tickets_to_approve,
+            moderator_id=moderator_id
+        )
+
+        # Mostrar resultados
+        console.print("[bold green]✅ Batch aprobado exitosamente[/bold green]\n")
+
+        results_table = Table(show_header=True)
+        results_table.add_column("Resultado", style="cyan")
+        results_table.add_column("Cantidad", style="green")
+
+        results_table.add_row("Aprobados", str(results["approved"]))
+        results_table.add_row("Duplicados", str(results["duplicated"]))
+        results_table.add_row("Errores", str(results["errors"]))
+
+        console.print(results_table)
+        console.print()
+
+        if results["errors"] > 0:
+            console.print(f"[yellow]⚠️  Hubo {results['errors']} errores. Revisa los logs.[/yellow]\n")
+
+    except typer.Exit:
+        raise
+    except Exception as e:
+        console.print(f"\n[bold red]❌ Error: {e}[/bold red]\n")
+        logger.exception("Error en approve-batch")
+        raise typer.Exit(code=1)
+
+
 if __name__ == "__main__":
     app()

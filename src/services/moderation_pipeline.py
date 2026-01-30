@@ -25,6 +25,7 @@ class ModerationPipeline:
     """Pipeline completo de moderación"""
 
     def __init__(self):
+        """Inicializa el pipeline de moderación."""
         # Repositorios
         self.dynamodb_repo = DynamoDBRepository()
         self.moderation_repo = ModerationDynamoDBRepository()
@@ -189,26 +190,40 @@ class ModerationPipeline:
             # ========================================
             # PASO 3: NORMALIZAR EANS
             # ========================================
+            # Detectar si items_df ya tiene el campo 'ean' (nueva estructura de DynamoDB)
+            items_have_ean = "ean" in items_df.columns and items_df["ean"].notna().any()
+
             if not skip_eans and not tickets_df.empty:
                 logger.info("\n[3/8] 🏷️  Normalizando EANs...")
 
-                eans_df = self.ean_service.process_eans_from_tickets(tickets_df)
+                if items_have_ean:
+                    # NUEVO FLUJO: items_df ya tiene EAN, normalizar in-place
+                    logger.info("   📦 Usando EANs directamente de items_df (nueva estructura)")
+                    items_df = self.ean_service.normalize_eans_in_items_df(items_df)
 
-                stats["eans_normalized"] = len(eans_df)
-                stats["eans_valid"] = (
-                    int(eans_df["ean_valido"].sum())
-                    if not eans_df.empty and "ean_valido" in eans_df.columns
-                    else 0
-                )
+                    stats["eans_normalized"] = len(items_df)
+                    stats["eans_valid"] = int(items_df["ean_valido"].sum())
+                    eans_df = pd.DataFrame()  # No se usa en el nuevo flujo
+                else:
+                    # FLUJO ANTIGUO: extraer EANs del textract (fallback para items viejos)
+                    logger.info("   📜 Extrayendo EANs del textract (estructura antigua)")
+                    eans_df = self.ean_service.process_eans_from_tickets(tickets_df)
+
+                    stats["eans_normalized"] = len(eans_df)
+                    stats["eans_valid"] = (
+                        int(eans_df["ean_valido"].sum())
+                        if not eans_df.empty and "ean_valido" in eans_df.columns
+                        else 0
+                    )
 
                 logger.info(
-                    f"   ✅ Normalizados {len(eans_df)} EANs ({stats['eans_valid']} válidos)"
+                    f"   ✅ Normalizados {stats['eans_normalized']} EANs ({stats['eans_valid']} válidos)"
                 )
 
-                # Guardar en DynamoDB moderation-results
-                if not dry_run:
+                # Guardar en DynamoDB moderation-results (solo en flujo antiguo)
+                if not dry_run and not eans_df.empty:
                     self.moderation_repo.save_ean_results(eans_df)
-                else:
+                elif dry_run and not eans_df.empty:
                     logger.info(f"   🔒 DRY-RUN: NO se guardaron EANs en moderation-results")
             else:
                 logger.info("\n[3/8] ⏭️  Omitiendo normalización de EANs")
@@ -258,19 +273,26 @@ class ModerationPipeline:
                             items_df["billId"].isin(buenos_dias_tickets["id"].astype(str))
                         ]
 
-                        if not bd_items.empty and not eans_df.empty:
-                            # Merge items con EANs normalizados
-                            # eans_df tiene 'ticketId' que es el UUID del bill
-                            # items_df tiene 'billId' que también es el UUID del bill
-                            ean_cols = ["ticketId", "ean", "cantidad", "ean_valido"]
-                            available_ean_cols = [c for c in ean_cols if c in eans_df.columns]
+                        if not bd_items.empty:
+                            if items_have_ean:
+                                # NUEVO FLUJO: items_df ya tiene EAN normalizado, usar directamente
+                                bd_items_with_ean = bd_items.copy()
+                                # Renombrar ean_normalized a ean para compatibilidad
+                                if "ean_normalized" in bd_items_with_ean.columns:
+                                    bd_items_with_ean["ean"] = bd_items_with_ean["ean_normalized"]
+                            elif not eans_df.empty:
+                                # FLUJO ANTIGUO: Merge items con EANs normalizados
+                                ean_cols = ["ticketId", "ean", "cantidad", "ean_valido"]
+                                available_ean_cols = [c for c in ean_cols if c in eans_df.columns]
 
-                            bd_items_with_ean = bd_items.merge(
-                                eans_df[available_ean_cols],
-                                left_on="billId",
-                                right_on="ticketId",
-                                how="left",
-                            )
+                                bd_items_with_ean = bd_items.merge(
+                                    eans_df[available_ean_cols],
+                                    left_on="billId",
+                                    right_on="ticketId",
+                                    how="left",
+                                )
+                            else:
+                                bd_items_with_ean = bd_items.copy()
 
                             bd_matched = self.buenos_dias_service.match_products_batch(
                                 bd_items_with_ean
@@ -284,19 +306,26 @@ class ModerationPipeline:
                         # Usar "id" (UUID del bill) para el join, NO "ticketId"
                         other_items = items_df[items_df["billId"].isin(other_tickets["id"].astype(str))]
 
-                        if not other_items.empty and not eans_df.empty:
-                            # Merge items con EANs normalizados
-                            # eans_df tiene 'ticketId' que es el UUID del bill
-                            # items_df tiene 'billId' que también es el UUID del bill
-                            ean_cols = ["ticketId", "ean", "cantidad", "ean_valido"]
-                            available_ean_cols = [c for c in ean_cols if c in eans_df.columns]
+                        if not other_items.empty:
+                            if items_have_ean:
+                                # NUEVO FLUJO: items_df ya tiene EAN normalizado, usar directamente
+                                other_items_with_ean = other_items.copy()
+                                # Renombrar ean_normalized a ean para compatibilidad
+                                if "ean_normalized" in other_items_with_ean.columns:
+                                    other_items_with_ean["ean"] = other_items_with_ean["ean_normalized"]
+                            elif not eans_df.empty:
+                                # FLUJO ANTIGUO: Merge items con EANs normalizados
+                                ean_cols = ["ticketId", "ean", "cantidad", "ean_valido"]
+                                available_ean_cols = [c for c in ean_cols if c in eans_df.columns]
 
-                            other_items_with_ean = other_items.merge(
-                                eans_df[available_ean_cols],
-                                left_on="billId",
-                                right_on="ticketId",
-                                how="left",
-                            )
+                                other_items_with_ean = other_items.merge(
+                                    eans_df[available_ean_cols],
+                                    left_on="billId",
+                                    right_on="ticketId",
+                                    how="left",
+                                )
+                            else:
+                                other_items_with_ean = other_items.copy()
 
                             general_matched = self.advanced_matching_service.match_products_batch(
                                 other_items_with_ean, catalog_embeddings
