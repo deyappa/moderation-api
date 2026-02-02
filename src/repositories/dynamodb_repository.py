@@ -262,65 +262,131 @@ class DynamoDBRepository:
 
         return items
 
-    def get_active_promotions(self, end_date: Optional[str] = None) -> pd.DataFrame:
+    def get_active_promotions(self, reference_date: Optional[str] = None) -> pd.DataFrame:
         """
-        Obtiene promociones activas
+        Obtiene promociones activas (donde reference_date está entre startDate y endDate).
+
+        La tabla main-table-prod contiene promociones con:
+        - PK = "promotion"
+        - SK = promotion_id
+        - GSI1PK = "promotion"
+        - GSI1SK = endDate (fecha de fin)
+        - data = { amount, brandID, name, description, startDate, endDate, type, ... }
 
         Args:
-            end_date: Fecha de fin de promociones (GSI1SK)
+            reference_date: Fecha de referencia para filtrar (default: hoy).
+                           Solo se retornan promociones donde startDate <= reference_date <= endDate.
 
         Returns:
-            DataFrame con promociones activas
+            DataFrame con promociones activas (datos aplanados del Map 'data')
         """
-        end_date = end_date or settings.promotions_end_date
-        logger.info(f"📥 Obteniendo promociones activas (end_date: {end_date})")
+        if reference_date is None:
+            reference_date = datetime.now().strftime("%Y-%m-%d")
+
+        logger.info(f"📥 Obteniendo promociones activas (fecha referencia: {reference_date})")
 
         items: List[Dict[str, Any]] = []
 
-        # Intentar usar índice GSI1
+        # Query usando GSI1 con GSI1PK="promotion"
+        # GSI1SK es el endDate, así que filtramos promociones que aún no expiraron
         try:
-            logger.info("⚡ Intentando usar índice GSI1 (QUERY)")
+            logger.info("⚡ Usando índice GSI1 (QUERY por GSI1PK='promotion')")
+
             response = self.promotions_table.query(
                 IndexName="GSI1",
-                KeyConditionExpression=Key("GSI1PK").eq("PROMO#ACTIVE") & Key("GSI1SK").eq(end_date),
+                KeyConditionExpression=Key("GSI1PK").eq("promotion") & Key("GSI1SK").gte(reference_date),
             )
             items.extend(response.get("Items", []))
 
             while "LastEvaluatedKey" in response:
                 response = self.promotions_table.query(
                     IndexName="GSI1",
-                    KeyConditionExpression=Key("GSI1PK").eq("PROMO#ACTIVE") & Key("GSI1SK").eq(end_date),
+                    KeyConditionExpression=Key("GSI1PK").eq("promotion") & Key("GSI1SK").gte(reference_date),
                     ExclusiveStartKey=response["LastEvaluatedKey"],
                 )
                 items.extend(response.get("Items", []))
 
-            logger.info(f"✅ Obtenidas {len(items)} promociones (por índice)")
-            return pd.DataFrame(items)
+            logger.info(f"✅ Obtenidos {len(items)} registros de promociones (por índice GSI1)")
 
         except Exception as e:
             logger.warning(f"⚠️ No se pudo usar índice GSI1. Fallback a SCAN. Motivo: {e}")
 
-        # Fallback a scan con filtro
-        try:
-            response = self.promotions_table.scan(
-                FilterExpression=Attr("GSI1SK").eq(end_date) & Attr("status").eq("ACTIVE")
-            )
-
-            items = response.get("Items", [])
-
-            while "LastEvaluatedKey" in response:
+            # Fallback: SCAN con filtro por PK="promotion"
+            try:
                 response = self.promotions_table.scan(
-                    FilterExpression=Attr("GSI1SK").eq(end_date) & Attr("status").eq("ACTIVE"),
-                    ExclusiveStartKey=response["LastEvaluatedKey"],
+                    FilterExpression=Attr("PK").eq("promotion")
                 )
-                items.extend(response.get("Items", []))
+                items = response.get("Items", [])
 
-            logger.info(f"✅ Obtenidas {len(items)} promociones activas (por scan)")
-            return pd.DataFrame(items)
+                while "LastEvaluatedKey" in response:
+                    response = self.promotions_table.scan(
+                        FilterExpression=Attr("PK").eq("promotion"),
+                        ExclusiveStartKey=response["LastEvaluatedKey"],
+                    )
+                    items.extend(response.get("Items", []))
 
-        except Exception as e:
-            logger.error(f"❌ Error obteniendo promociones: {e}")
-            raise
+                logger.info(f"✅ Obtenidos {len(items)} registros de promociones (por scan)")
+
+            except Exception as e:
+                logger.error(f"❌ Error obteniendo promociones: {e}")
+                raise
+
+        # Aplanar estructura: extraer datos del Map 'data' y filtrar por startDate
+        flattened_items = self._flatten_promotion_items(items, reference_date)
+        logger.info(f"✅ {len(flattened_items)} promociones activas después de filtrar por startDate")
+        return pd.DataFrame(flattened_items)
+
+    def _flatten_promotion_items(
+        self, items: List[Dict[str, Any]], reference_date: str
+    ) -> List[Dict[str, Any]]:
+        """
+        Aplana la estructura de promociones extrayendo campos del Map 'data'.
+
+        También filtra por startDate <= reference_date (el filtro por endDate
+        ya se hizo en la query).
+
+        Args:
+            items: Lista de items raw de DynamoDB
+            reference_date: Fecha de referencia para filtrar por startDate
+
+        Returns:
+            Lista de promociones aplanadas y filtradas
+        """
+        flattened = []
+
+        for item in items:
+            data_map = item.get("data", {})
+            if not isinstance(data_map, dict):
+                continue
+
+            # Verificar que startDate <= reference_date
+            start_date = data_map.get("startDate", "")
+            if start_date and start_date > reference_date:
+                # Promoción aún no ha comenzado
+                continue
+
+            flat_item = {
+                # Campos de nivel superior
+                "promotion_id": item.get("SK"),
+                "PK": item.get("PK"),
+                "SK": item.get("SK"),
+                "GSI1PK": item.get("GSI1PK"),
+                "GSI1SK": item.get("GSI1SK"),
+                # Campos del Map 'data'
+                "amount": data_map.get("amount"),
+                "brandID": data_map.get("brandID"),
+                "name": data_map.get("name"),
+                "description": data_map.get("description"),
+                "startDate": data_map.get("startDate"),
+                "endDate": data_map.get("endDate"),
+                "type": data_map.get("type"),
+                "supplierID": data_map.get("supplierID"),
+                "listOfProducts": data_map.get("listOfProducts"),
+            }
+
+            flattened.append(flat_item)
+
+        return flattened
 
     def get_all_brands(self, use_cache: bool = True) -> pd.DataFrame:
         """

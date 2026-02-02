@@ -1,8 +1,13 @@
 """
-Servicio de aplicación de promociones
+Servicio de aplicación de promociones.
+
+Lógica basada en el notebook original (moderacion-deyappa):
+- BYBRAND: Aplica a todos los productos de una marca
+- BYUNIT: Aplica a productos específicos por EAN
 """
-from typing import Dict, List
+from typing import Dict, List, Optional
 import pandas as pd
+from rapidfuzz import fuzz
 
 from src.config.logger import logger
 
@@ -17,56 +22,181 @@ class PromotionService:
         self, matched_products_df: pd.DataFrame, promotions_df: pd.DataFrame
     ) -> pd.DataFrame:
         """
-        Aplica promociones a productos matched
+        Aplica promociones a productos matched.
+
+        Lógica (basada en notebook original):
+        1. BYBRAND: Si promotion.name/description == matched_brand → aplicar
+        2. BYUNIT: Si EAN está en listOfProducts → aplicar
 
         Args:
-            matched_products_df: DataFrame con productos matched
-            promotions_df: DataFrame con promociones activas
+            matched_products_df: DataFrame con productos matched (debe tener 'matched_brand')
+            promotions_df: DataFrame con promociones activas (debe tener 'type', 'name', 'amount')
 
         Returns:
-            DataFrame con promociones aplicadas
+            DataFrame con columnas adicionales: promotion_id, promotion_amount, brandID
         """
         logger.info(f"🎁 Aplicando promociones a {len(matched_products_df)} productos...")
+        logger.info(f"   📋 Promociones disponibles: {len(promotions_df)}")
 
         if promotions_df.empty:
             logger.warning("⚠️  No hay promociones activas")
-            return matched_products_df
+            result = matched_products_df.copy()
+            result["promotion_id"] = None
+            result["promotion_amount"] = 0.0
+            result["promotion_brandID"] = None
+            return result
 
-        # Expandir listOfProducts de promociones
-        promo_expanded = self._expand_promotions(promotions_df)
-
-        # Merge por EAN o productId
+        # Preparar DataFrames
         result = matched_products_df.copy()
         result["promotion_id"] = None
         result["promotion_amount"] = 0.0
+        result["promotion_brandID"] = None
 
-        # Matching por EAN
-        if "ean" in result.columns and "listOfProducts" in promo_expanded.columns:
-            for idx, promo in promo_expanded.iterrows():
-                eligible_products = promo.get("listOfProducts", [])
+        # Separar promociones por tipo
+        bybrand_promos = promotions_df[promotions_df["type"] == "BYBRAND"].copy()
+        byunit_promos = promotions_df[promotions_df["type"] == "BYUNIT"].copy()
 
-                if isinstance(eligible_products, str):
-                    import json
+        logger.info(f"   🏷️  Promociones BYBRAND: {len(bybrand_promos)}")
+        logger.info(f"   📦 Promociones BYUNIT: {len(byunit_promos)}")
 
+        # Expandir listOfProducts para BYUNIT
+        byunit_promos = self._expand_promotions(byunit_promos)
+
+        # =============================================
+        # 1) MATCHING POR MARCA (BYBRAND)
+        # =============================================
+        bybrand_applied = 0
+        if not bybrand_promos.empty and "matched_brand" in result.columns:
+            # Crear lookup de marca -> promoción (normalizado)
+            # Convertir a dict para evitar problemas con Series de pandas
+            brand_promo_map = {}
+            for _, promo in bybrand_promos.iterrows():
+                promo_dict = promo.to_dict()
+                # Usar name o description como nombre de marca
+                promo_brand = promo_dict.get("name") or promo_dict.get("description") or ""
+                if promo_brand and not pd.isna(promo_brand):
+                    brand_key = self._normalize_brand_name(str(promo_brand))
+                    if brand_key not in brand_promo_map:
+                        brand_promo_map[brand_key] = promo_dict
+
+            logger.info(f"   🗺️  Marcas con promoción BYBRAND: {list(brand_promo_map.keys())[:10]}...")
+
+            # Aplicar promociones por marca
+            for idx in result.index:
+                if result.at[idx, "promotion_id"] is not None:
+                    continue  # Ya tiene promoción
+
+                matched_brand = result.at[idx, "matched_brand"]
+                if not matched_brand or pd.isna(matched_brand):
+                    continue
+
+                brand_key = self._normalize_brand_name(str(matched_brand))
+
+                # Buscar match exacto primero
+                if brand_key in brand_promo_map:
+                    promo = brand_promo_map[brand_key]
+                    result.at[idx, "promotion_id"] = promo.get("promotion_id") or promo.get("SK")
+                    result.at[idx, "promotion_amount"] = float(promo.get("amount") or 0)
+                    result.at[idx, "promotion_brandID"] = promo.get("brandID")
+                    bybrand_applied += 1
+                else:
+                    # Buscar match fuzzy (>= 85% similitud)
+                    best_match = None
+                    best_score = 0
+                    for promo_key, promo in brand_promo_map.items():
+                        score = fuzz.ratio(brand_key, promo_key)
+                        if score >= 85 and score > best_score:
+                            best_score = score
+                            best_match = promo
+
+                    if best_match is not None:
+                        result.at[idx, "promotion_id"] = best_match.get("promotion_id") or best_match.get("SK")
+                        result.at[idx, "promotion_amount"] = float(best_match.get("amount") or 0)
+                        result.at[idx, "promotion_brandID"] = best_match.get("brandID")
+                        bybrand_applied += 1
+
+        logger.info(f"   ✅ BYBRAND aplicadas: {bybrand_applied}")
+
+        # =============================================
+        # 2) MATCHING POR EAN (BYUNIT)
+        # =============================================
+        byunit_applied = 0
+        ean_col = self._find_ean_column(result)
+
+        if not byunit_promos.empty and ean_col:
+            # Crear lookup de EAN -> promoción
+            # Convertir a dict para evitar problemas con Series de pandas
+            ean_promo_map = {}
+            for _, promo in byunit_promos.iterrows():
+                promo_dict = promo.to_dict()
+                eligible_eans = promo_dict.get("listOfProducts", [])
+                if isinstance(eligible_eans, str):
                     try:
-                        eligible_products = json.loads(eligible_products)
+                        import json
+                        eligible_eans = json.loads(eligible_eans)
                     except:
-                        eligible_products = []
+                        eligible_eans = [eligible_eans] if eligible_eans else []
 
-                for ean in eligible_products:
-                    mask = result["ean"] == str(ean)
-                    result.loc[mask, "promotion_id"] = promo.get("SK", promo.get("promotionId"))
-                    result.loc[mask, "promotion_amount"] = promo.get("amount", 0)
+                if not isinstance(eligible_eans, list):
+                    eligible_eans = []
 
-        # Estadísticas
+                for ean in eligible_eans:
+                    ean_str = str(ean).strip()
+                    if ean_str and ean_str != "none":
+                        if ean_str not in ean_promo_map:
+                            ean_promo_map[ean_str] = promo_dict
+
+            logger.info(f"   🔢 EANs con promoción BYUNIT: {len(ean_promo_map)}")
+
+            # Aplicar promociones por EAN
+            for idx in result.index:
+                if result.at[idx, "promotion_id"] is not None:
+                    continue  # Ya tiene promoción (BYBRAND)
+
+                ean = result.at[idx, ean_col]
+                if not ean or pd.isna(ean):
+                    continue
+
+                ean_str = str(ean).strip()
+                if ean_str in ean_promo_map:
+                    promo = ean_promo_map[ean_str]
+                    result.at[idx, "promotion_id"] = promo.get("promotion_id") or promo.get("SK")
+                    result.at[idx, "promotion_amount"] = float(promo.get("amount") or 0)
+                    result.at[idx, "promotion_brandID"] = promo.get("brandID")
+                    byunit_applied += 1
+
+        logger.info(f"   ✅ BYUNIT aplicadas: {byunit_applied}")
+
+        # =============================================
+        # ESTADÍSTICAS FINALES
+        # =============================================
         with_promo = result[result["promotion_id"].notna()]
-        logger.info(f"✅ Promociones aplicadas a {len(with_promo)} productos")
+        total_applied = len(with_promo)
+        total_amount = with_promo["promotion_amount"].sum() if total_applied > 0 else 0
 
-        if len(with_promo) > 0:
-            total_amount = with_promo["promotion_amount"].sum()
-            logger.info(f"💰 Total en promociones: ${total_amount:,.2f}")
+        logger.info(f"✅ Total promociones aplicadas: {total_applied}")
+        logger.info(f"💰 Total en cashback: ${total_amount:,.2f}")
 
         return result
+
+    def _normalize_brand_name(self, name: str) -> str:
+        """Normaliza nombre de marca para comparación."""
+        if not name:
+            return ""
+        import unicodedata
+        # Remover acentos
+        name = unicodedata.normalize("NFD", name)
+        name = "".join(c for c in name if unicodedata.category(c) != "Mn")
+        # Lowercase y strip
+        return name.lower().strip()
+
+    def _find_ean_column(self, df: pd.DataFrame) -> Optional[str]:
+        """Encuentra la columna de EAN en el DataFrame."""
+        possible_cols = ["ean_normalized", "ean", "matched_ean", "ean_original", "EAN"]
+        for col in possible_cols:
+            if col in df.columns:
+                return col
+        return None
 
     def apply_business_limits(
         self,
